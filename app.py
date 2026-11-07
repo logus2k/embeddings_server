@@ -42,7 +42,10 @@ measured with 32 requests (wall) / the 64+64 burst (rerank worst): 1 -> 17.9 s /
 latency, and leaves CPU for others. A failing rerank batch fails its own requests; the batcher goes on
 (before, one exception ended it and every later rerank waited forever).
 """
-import os, time, asyncio, gc, threading
+import os, time, asyncio, gc, threading, faulthandler, signal
+# every thread's stack to the log on SIGUSR1 (docker kill -s USR1 embeddings-server): the container allows no ptrace,
+# so a hang could not be read (2026-11-05: one thread at 100% CPU, every rerank and embed waiting; Cortex register #332)
+faulthandler.register(signal.SIGUSR1, all_threads=True)
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from typing import List, Optional
@@ -181,6 +184,8 @@ def _gpu_release() -> float:
     if not accs:
         _gpu_released[0] = True
         return 0.0
+    print(f"[emb-srv] gpu memory: giving back (idle {time.monotonic() - _gpu_last[0]:.0f} s)", flush=True)   # a release
+    # that never ends shows as this line without its "given back" one (register #332)
     with _gpu_lock:
         if _gpu_busy[0]:
             return -1.0
