@@ -18,7 +18,8 @@ Env:
   RERANK_DEVICE            cuda / xpu / cpu (default: the GPU PyTorch finds - cuda, then xpu - else cpu)
   RERANK_MODEL_PATH        (default on-disk bge-reranker-v2-m3)
   RERANK_MAX_LENGTH        per-pair token cap (default 512; model max 8192)
-  RERANK_MAX_BATCH         max pairs per rerank forward (default 64, VRAM bound)
+  RERANK_MAX_BATCH         pairs at which the batcher stops waiting for more requests to join (default 64); the
+                           forwards themselves are bounded by RERANK_TOKEN_BUDGET
   RERANK_BATCH_WINDOW_MS   coalescing window (default 5 ms)
   EMBED_ENABLED            load bge-m3 for /embed (default false)
   EMBED_MODEL_PATH         (default on-disk bge-m3)
@@ -327,10 +328,12 @@ async def _batcher():
         flat: List[List[str]] = []; spans = []
         for j in jobs:
             spans.append((j, len(flat), len(flat) + len(j.pairs))); flat.extend(j.pairs)
-        scores: List[float] = []
         try:
-            for i in range(0, len(flat), RR_MAXBATCH):
-                scores.extend(await loop.run_in_executor(_RR_POOL, _rr_score, flat[i:i + RR_MAXBATCH]))
+            # every pair at once: _rr_score sorts them all by length and runs them in groups within the token budget.
+            # In slices of RERANK_MAX_BATCH, each sorted alone, short and long passages shared padded forwards: a search
+            # over 13 domains (6,168 passages, 2.8 M tokens) took 29.7 s that way and 18.2 s sorted together, same
+            # scores to half-precision noise (largest difference 0.012, the same first 40 in the same order; 2026-11-15)
+            scores = await loop.run_in_executor(_RR_POOL, _rr_score, flat)
         except Exception as e:  # noqa: BLE001 - this batch's requests fail; the batcher carries on
             print(f"[emb-srv] rerank batch failed: {type(e).__name__}: {e}", flush=True)
             for j in jobs:
