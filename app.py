@@ -101,10 +101,18 @@ _RR_POOL = ThreadPoolExecutor(1, thread_name_prefix="rerank")
 _EM_POOL = ThreadPoolExecutor(EMBED_CONCURRENCY, thread_name_prefix="embed")
 _EM_DTYPE = _dtype(EM_DEVICE)
 
-print(f"[emb-srv] device={DEVICE} rerank={RR_PATH} embed_enabled={EMBED_ENABLED}", flush=True)
+# Started by a lease's release (the process re-executed itself, _reexec): the models stay in host memory and the GPU is
+# not touched - a live CUDA context alone holds ~440 MiB of the card (measured 2026-11-17, Cortex register #468), which
+# moving the models to the host could not give back. The next request, /admin/load or the lapse brings them to the GPU.
+_START_UNTIL = float(os.environ.pop("EMB_LEASE_UNTIL", "0") or 0)
+_START_RELEASED = _START_UNTIL > time.time()
+_RR_START = "cpu" if _START_RELEASED else DEVICE
+_EM_START = "cpu" if _START_RELEASED else EM_DEVICE
+print(f"[emb-srv] device={DEVICE} rerank={RR_PATH} embed_enabled={EMBED_ENABLED}"
+      f"{' (lease: released, models in host memory)' if _START_RELEASED else ''}", flush=True)
 _t = time.time()
 _rr_tok = AutoTokenizer.from_pretrained(RR_PATH)
-_rr_model = AutoModelForSequenceClassification.from_pretrained(RR_PATH, dtype=_DTYPE).to(DEVICE).eval()
+_rr_model = AutoModelForSequenceClassification.from_pretrained(RR_PATH, dtype=_DTYPE).to(_RR_START).eval()
 print(f"[emb-srv] reranker ready in {time.time()-_t:.1f}s "
       f"(max_len={RR_MAXLEN} max_batch={RR_MAXBATCH} window={RR_WINDOW*1000:.0f}ms)", flush=True)
 
@@ -112,13 +120,13 @@ _em_tok = _em_model = _sparse_linear = None
 if EMBED_ENABLED:
     _t = time.time()
     _em_tok = AutoTokenizer.from_pretrained(EM_PATH)
-    _em_model = AutoModel.from_pretrained(EM_PATH, dtype=_EM_DTYPE).to(EM_DEVICE).eval()
+    _em_model = AutoModel.from_pretrained(EM_PATH, dtype=_EM_DTYPE).to(_EM_START).eval()
     # learned-sparse head: Linear(hidden, 1); weights in sparse_linear.pt
-    sd = torch.load(os.path.join(EM_PATH, "sparse_linear.pt"), map_location=EM_DEVICE)
+    sd = torch.load(os.path.join(EM_PATH, "sparse_linear.pt"), map_location=_EM_START)
     _sparse_linear = torch.nn.Linear(_em_model.config.hidden_size, 1)
     _sparse_linear.load_state_dict(sd)
-    _sparse_linear = _sparse_linear.to(EM_DEVICE).to(_EM_DTYPE).eval()
-    print(f"[emb-srv] bge-m3 (dense+sparse) ready in {time.time()-_t:.1f}s on {EM_DEVICE}", flush=True)
+    _sparse_linear = _sparse_linear.to(_EM_START).to(_EM_DTYPE).eval()
+    print(f"[emb-srv] bge-m3 (dense+sparse) ready in {time.time()-_t:.1f}s on {_EM_START}", flush=True)
 
 
 # ==== GPU memory given back when idle =====================================
@@ -131,7 +139,9 @@ _gpu_released = [True]                # nothing used since the last release: not
 _gpu_freed_total = [0.0]
 # The lease (Cortex's GPU ledger, as the speech services' /admin/release): the models moved to host memory for
 # `minutes`; the next request, or the lapse of the lease, brings them back.
-_lease = {"state": "loaded", "until": None, "reason": "", "by": ""}
+_lease = ({"state": "released", "until": _START_UNTIL, "reason": os.environ.pop("EMB_LEASE_REASON", ""),
+           "by": os.environ.pop("EMB_LEASE_BY", "")} if _START_RELEASED else {"state": "loaded", "until": None, "reason": "", "by": ""})
+_restarting = [False]
 
 
 def _models_to(host: bool) -> None:
@@ -203,27 +213,54 @@ def _gpu_release() -> float:
     return freed
 
 
+def _initialized() -> bool:
+    """A context is open on an accelerator (it holds ~440 MiB of the card while the process lives)."""
+    return any(getattr(torch, d).is_initialized() for d in ("cuda", "xpu")
+               if hasattr(torch, d) and hasattr(getattr(torch, d), "is_initialized"))
+
+
+def _reexec() -> None:
+    """The process started again in its place (same pid, same command), the lease in its environment: it comes up with
+    the models in host memory and no context on the card. Holds _gpu_lock from the release on, so no request starts on
+    the GPU meanwhile; waits a moment for the release's answer to reach the caller."""
+    _gpu_lock.acquire()
+    time.sleep(0.5)
+    print("[emb-srv] gpu lease: the process starts again without the GPU", flush=True)
+    import sys
+    os.execv(sys.executable, [sys.executable, *sys.argv])
+
+
 def _lease_release(reason: str, minutes: float, by: str) -> dict:
-    """The models to host memory for `minutes` (1-120); again = the lease renewed. Waits up to 60 s for the work in flight."""
+    """The models off the card for `minutes` (1-120); again = the lease renewed. Waits up to 60 s for the work in flight.
+    With a context open on the card the process starts again without one (_reexec): moving the models to host memory gave
+    back their memory but not the context's ~440 MiB (Cortex register #468); otherwise the models go to host memory."""
     minutes = max(1.0, min(120.0, float(minutes or 10)))
     deadline = time.monotonic() + 60
     while True:
         with _gpu_lock:
             if not _gpu_busy[0]:
                 before = _reserved()
-                if _lease["state"] == "loaded":
+                until = time.time() + minutes * 60
+                restart = _initialized() and not _restarting[0]
+                if restart:
+                    os.environ.update(EMB_LEASE_UNTIL=str(until), EMB_LEASE_REASON=str(reason)[:100], EMB_LEASE_BY=str(by)[:60])
+                    _restarting[0] = True
+                    _lease["state"] = "released"
+                    threading.Thread(target=_reexec, daemon=True).start()
+                elif _lease["state"] == "loaded":
                     _models_to(host=True)
                     _lease["state"] = "released"
                     _gpu_released[0] = True
-                _lease.update(until=time.time() + minutes * 60, reason=str(reason)[:100], by=str(by)[:60])
-                freed = (before - _reserved()) / 2**20
+                _lease.update(until=until, reason=str(reason)[:100], by=str(by)[:60])
+                freed = before / 2**20 if restart else (before - _reserved()) / 2**20
                 break
         if time.monotonic() > deadline:
             return {"ok": False, "error": "requests held the GPU for over 60 s", **_lease_state()}
         time.sleep(0.2)
     print(f"[emb-srv] gpu lease: released for {by or '?'} ({reason or 'no reason'}), {minutes:g} min, "
-          f"{freed:.0f} MiB given back ({_reserved() / 2**20:.0f} MiB still reserved)", flush=True)
-    return {"ok": True, "freed_mib": round(freed), **_lease_state()}
+          f"{freed:.0f} MiB given back" + (" and the context: the process starts again" if restart
+                                           else f" ({_reserved() / 2**20:.0f} MiB still reserved)"), flush=True)
+    return {"ok": True, "freed_mib": round(freed), "restarting": restart, **_lease_state()}
 
 
 def _lease_load(why: str) -> dict:
