@@ -106,7 +106,11 @@ _EM_DTYPE = _dtype(EM_DEVICE)
 # moving the models to the host could not give back. The next request, /admin/load or the lapse brings them to the GPU.
 _START_UNTIL = float(os.environ.pop("EMB_LEASE_UNTIL", "0") or 0)
 _START_RELEASED = _START_UNTIL > time.time()
-_RR_START = "cpu" if _START_RELEASED else DEVICE
+# The reranker itself can be off the accelerator while the rest stays (PUT /admin/models {reranker: "unloaded"}): Cortex's
+# Settings > Knowledge base > Ranker = Fusion orders without it (its register #725). RERANK_START=unloaded starts so.
+_RR = {"state": "unloaded" if os.getenv("RERANK_START", "loaded").strip().lower() == "unloaded" else "loaded"}
+_rr_lock = threading.Lock()           # a rerank and a move of the reranker never overlap
+_RR_START = "cpu" if (_START_RELEASED or _RR["state"] == "unloaded") else DEVICE
 _EM_START = "cpu" if _START_RELEASED else EM_DEVICE
 print(f"[emb-srv] device={DEVICE} rerank={RR_PATH} embed_enabled={EMBED_ENABLED}"
       f"{' (lease: released, models in host memory)' if _START_RELEASED else ''}", flush=True)
@@ -146,8 +150,9 @@ _restarting = [False]
 
 def _models_to(host: bool) -> None:
     """Every model on an accelerator to the host (host=True) or back to its device. Called under _gpu_lock, nothing in flight."""
-    rr_dev = "cpu" if host else DEVICE
-    _rr_model.to(rr_dev)
+    rr_dev = "cpu" if host or _RR["state"] == "unloaded" else DEVICE
+    with _rr_lock:
+        _rr_model.to(rr_dev)
     if _em_model is not None and EM_DEVICE != "cpu":
         em_dev = "cpu" if host else EM_DEVICE
         _em_model.to(em_dev)
@@ -276,6 +281,54 @@ def _lease_load(why: str) -> dict:
     return {"ok": True, **_lease_state()}
 
 
+def _rr_set(state: str) -> dict:
+    """The reranker on its device ("loaded") or in host memory ("unloaded": its memory on the card given back)."""
+    with _rr_lock:
+        if state != _RR["state"]:
+            _t = time.time()
+            before = _reserved()
+            _rr_model.to(DEVICE if state == "loaded" else "cpu")
+            _RR["state"] = state
+            gc.collect()
+            for a in _accelerators():
+                a.empty_cache()
+            moved = (before - _reserved()) / 2**20
+            print(f"[emb-srv] reranker {state} in {time.time() - _t:.1f}s ({abs(moved):.0f} MiB of the card "
+                  f"{'given back' if moved >= 0 else 'taken'})", flush=True)
+    return _models_state()
+
+
+def _em_set(where: str) -> dict:
+    """bge-m3 on the accelerator ("gpu": cuda or xpu, float16) or the CPU ("cpu", float32), moved at runtime: waits up
+    to 60 s for the work in flight, and no request starts meanwhile (_gpu_lock)."""
+    global EM_DEVICE, _EM_DTYPE
+    target = _gpu() if where == "gpu" else "cpu"
+    if _em_model is None or target == EM_DEVICE:
+        return _models_state()
+    deadline = time.monotonic() + 60
+    while True:
+        with _gpu_lock:
+            if not _gpu_busy[0]:
+                _t = time.time()
+                dtype = _dtype(target)
+                _em_model.to(target, dtype=dtype)
+                _sparse_linear.to(target, dtype=dtype)
+                was, EM_DEVICE, _EM_DTYPE = EM_DEVICE, target, dtype
+                gc.collect()
+                for a in [getattr(torch, d) for d in ("cuda", "xpu") if hasattr(torch, d) and getattr(torch, d).is_available()]:
+                    a.empty_cache()
+                print(f"[emb-srv] embedder moved {was} -> {target} in {time.time() - _t:.1f}s", flush=True)
+                return _models_state()
+        if time.monotonic() > deadline:
+            return {"ok": False, "error": "requests held the models for over 60 s", **_models_state()}
+        time.sleep(0.2)
+
+
+def _models_state() -> dict:
+    return {"reranker": {"state": _RR["state"], "device": DEVICE}, "embedder": {"device": EM_DEVICE, "enabled": EMBED_ENABLED},
+            "accelerator": _gpu(), "gpu_mib": round(_reserved() / 2**20)}
+
+
 def _lease_state() -> dict:
     until = _lease["until"]
     return {"state": _lease["state"], "lease": {**_lease, "seconds_left": max(0, round(until - time.time())) if until else None},
@@ -329,13 +382,19 @@ def _groups(lengths: List[int], budget: int) -> List[List[int]]:
 @_gpu_work
 @torch.inference_mode()
 def _rr_score(pairs: List[List[str]]) -> List[float]:
-    enc = _rr_tok(pairs, truncation=True, max_length=RR_MAXLEN)
-    scores: List[float] = [0.0] * len(pairs)
-    for g in _groups([len(x) for x in enc["input_ids"]], RR_TOKEN_BUDGET):
-        inp = _rr_tok.pad({k: [enc[k][i] for i in g] for k in enc.keys()}, return_tensors="pt").to(DEVICE)
-        for i, s in zip(g, _rr_model(**inp).logits.view(-1).float().cpu().tolist()):
-            scores[i] = s
-    return scores
+    with _rr_lock:
+        if _RR["state"] == "unloaded":               # asked for while unloaded: back on its device (and said, so a use
+            _t = time.time()                         # that still calls it under Fusion shows in the log)
+            _rr_model.to(DEVICE)
+            _RR["state"] = "loaded"
+            print(f"[emb-srv] reranker loaded back by a request ({time.time() - _t:.1f}s)", flush=True)
+        enc = _rr_tok(pairs, truncation=True, max_length=RR_MAXLEN)
+        scores: List[float] = [0.0] * len(pairs)
+        for g in _groups([len(x) for x in enc["input_ids"]], RR_TOKEN_BUDGET):
+            inp = _rr_tok.pad({k: [enc[k][i] for i in g] for k in enc.keys()}, return_tensors="pt").to(DEVICE)
+            for i, s in zip(g, _rr_model(**inp).logits.view(-1).float().cpu().tolist()):
+                scores[i] = s
+        return scores
 
 
 class _Job:
@@ -533,9 +592,35 @@ async def admin_load():
     return await asyncio.get_running_loop().run_in_executor(None, _lease_load, "asked")
 
 
+class Models(BaseModel):
+    reranker: Optional[str] = None       # "loaded" | "unloaded"
+    embedder: Optional[str] = None       # "gpu" | "cpu"
+
+
+@app.get("/admin/models", dependencies=[Depends(admin)])
+def models_state():
+    return _models_state()
+
+
+@app.put("/admin/models", dependencies=[Depends(admin)])
+async def models_set(body: Models):
+    """Where the models are (Cortex, from its settings: the Ranker and the embedder's device)."""
+    if body.reranker is not None and body.reranker not in ("loaded", "unloaded"):
+        raise HTTPException(400, "reranker: loaded or unloaded")
+    if body.embedder is not None and body.embedder not in ("gpu", "cpu"):
+        raise HTTPException(400, "embedder: gpu or cpu")
+    loop = asyncio.get_running_loop()
+    out = _models_state()
+    if body.reranker is not None:
+        out = await loop.run_in_executor(None, _rr_set, body.reranker)
+    if body.embedder is not None:
+        out = await loop.run_in_executor(None, _em_set, body.embedder)
+    return out
+
+
 @app.get("/health")
 def health():
-    return {"status": "ok", "device": DEVICE, "rerank_model": RR_PATH,
+    return {"status": "ok", "device": DEVICE, "rerank_model": RR_PATH, "rerank_state": _RR["state"],
             "rerank_max_batch": RR_MAXBATCH, "embed_enabled": EMBED_ENABLED,
             "embed_model": EM_PATH if EMBED_ENABLED else None,
             "embed_device": EM_DEVICE if EMBED_ENABLED else None}
