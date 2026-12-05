@@ -28,6 +28,11 @@ services:
       # #108). Batches stay within RERANK_TOKEN_BUDGET / EMBED_TOKEN_BUDGET padded tokens (app.py _groups)
       RERANK_MAX_LENGTH: "${RERANK_MAX_LENGTH:-8192}"
       EMBED_MAX_LENGTH: "${EMBED_MAX_LENGTH:-8192}"
+      # the padded tokens of one reranker forward (app.py _groups: a call's passages sorted by length, in groups within
+      # this): 2048 since 2026-12-05 (cortex register #798, platform-profiles plan 3.5) - on the RTX 4090, 20 document
+      # passages 228 -> 112 ms, 20 2Wiki passages 97 -> 54 ms, no top-5 set changed (0 of 110); the default 32,768
+      # padded a whole call to its longest passage
+      RERANK_TOKEN_BUDGET: "${RERANK_TOKEN_BUDGET:-2048}"
       RERANK_BATCH_WINDOW_MS: "5"
       EMBED_ENABLED: "true"           # sparse for hybrid retrieval
       # cuda since 2026-10-14: ingestion embeds 200-500 passages/s against 1.8 on the CPU (a 4,400-passage domain in
