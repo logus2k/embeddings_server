@@ -25,6 +25,32 @@ Env:
   EMBED_MODEL_PATH         (default on-disk bge-m3)
   EMBED_MAX_LENGTH         (default 512; model max 8192)
   EMBED_CONCURRENCY        /embed requests computed at once (default 4)
+  DENSE_ENABLED            load a second, dense-only embedding model beside bge-m3 (default false): /embed with
+                           dense_model=<its name> answers its vectors, and bge-m3's sparse weights when asked for both
+  DENSE_MODEL_PATH         (default on-disk harrier-oss-v1-0.6b: a decoder - the LAST token is the text's vector, the
+                           padding on the left; a question is given DENSE_QUERY_PREFIX, a passage is given as it is)
+  DENSE_MODEL_NAME         the name callers ask for (default: the folder's name)
+  DENSE_QUERY_PREFIX       what a question is given first (default: harrier's instruction); DENSE_PASSAGE_PREFIX the
+                           same for a passage (default none); DENSE_POOL last (default) or mean (the mean of the
+                           text's tokens); DENSE_DTYPE the precision on the GPU when not the embedder's (bfloat16).
+                           nvidia/Nemotron-3-Embed-1B-BF16: "query: ", "passage: ", mean, bfloat16 (its card)
+  RERANK2_ENABLED          load a second reranker beside the first (default false; PyTorch only): /v1/rerank with
+                           model=<its name> is scored by it, every other request by the first, as before
+  RERANK2_MODEL_PATH       (default on-disk Nemotron-3.5-Rerank-1B-BF16: its own model code, in its folder, is run -
+                           trust_remote_code; a pair is written with the checkpoint's chat template)
+  RERANK2_MODEL_NAME       the name callers ask for (default: the folder's name)
+  RERANK2_CALIBRATION      a JSON file {x: [...], y: [...]}: the second reranker's raw score x is answered as y
+                           (straight lines between the points) - bge-reranker-v2-m3's logit scale, which every
+                           caller's thresholds are set on; the raw score is answered beside it (raw_score). Default
+                           calibration/<name>.json beside this file; none = raw scores
+  RERANK2_TOKEN_BUDGET     padded tokens of one of its forward passes (default RERANK_TOKEN_BUDGET)
+  RERANK2_DTYPE            its precision on the GPU: bfloat16 (default, the checkpoint's) or float32; float16 overflows
+  RERANK2_TEXT_ONLY        true (default): its picture encoder is not kept on the card (text pairs never run it)
+  RERANK_IDLE_UNLOAD_SECONDS  with a second reranker: the FIRST one is read from disk only when a request asks for it
+                           and dropped again after this many seconds without one (0, the default: loaded as always).
+                           Its ~1.1 GB of the card is then held only while a caller of it is active; the first
+                           request after a drop waits the ~2 s of its load
+  DENSE_TOKEN_BUDGET       padded tokens of one of its forward passes (default 12000)
   EMBED_BACKEND            torch (default) or openvino (ov_backend.py: the Intel Arc without PyTorch's xpu runtime - its
                            models the fp32 ONNX exports RERANK_ONNX_PATH / EMBED_ONNX_PATH, compiled into OV_CACHE_DIR)
 
@@ -45,7 +71,7 @@ measured with 32 requests (wall) / the 64+64 burst (rerank worst): 1 -> 17.9 s /
 latency, and leaves CPU for others. A failing rerank batch fails its own requests; the batcher goes on
 (before, one exception ended it and every later rerank waited forever).
 """
-import os, time, asyncio, gc, threading, faulthandler, signal
+import os, time, asyncio, bisect, gc, threading, faulthandler, signal
 # every thread's stack to the log on SIGUSR1 (docker kill -s USR1 embeddings-server): the container allows no ptrace,
 # so a hang could not be read (2026-11-05: one thread at 100% CPU, every rerank and embed waiting; Cortex register #332)
 faulthandler.register(signal.SIGUSR1, all_threads=True)
@@ -129,8 +155,42 @@ EM_MAXLEN = int(os.getenv("EMBED_MAX_LENGTH", "512"))
 EM_DEVICE = os.getenv("EMBED_DEVICE", "cpu")
 EMBED_CONCURRENCY = max(1, int(os.getenv("EMBED_CONCURRENCY", "4")))
 EM_TOKEN_BUDGET = int(os.getenv("EMBED_TOKEN_BUDGET", str(32 * 512)))   # as RERANK_TOKEN_BUDGET, for /embed
+# ---- a second dense model (optional): Cortex's dense leg since 2026-12-26 (microsoft/harrier-oss-v1-0.6b, 1,024
+# dimensions as bge-m3's; bge-m3 stays for the sparse leg). PyTorch only: no OpenVINO export of it yet.
+DENSE_PATH = os.getenv("DENSE_MODEL_PATH", "/models/harrier-oss-v1-0.6b")
+DENSE_NAME = os.getenv("DENSE_MODEL_NAME") or os.path.basename(DENSE_PATH.rstrip("/"))
+DENSE_ENABLED = (EMBED_ENABLED and os.getenv("EMBED_BACKEND", "torch").strip().lower() != "openvino"
+                 and os.getenv("DENSE_ENABLED", "false").lower() in ("1", "true", "yes"))
+# the model card's own instruction for a search question (its web_search_query prompt); a passage gets none
+DENSE_QUERY_PREFIX = os.getenv("DENSE_QUERY_PREFIX") or "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: "
+DENSE_TOKEN_BUDGET = int(os.getenv("DENSE_TOKEN_BUDGET", "12000"))
+# another model's own way (nvidia/Nemotron-3-Embed-1B-BF16, 2026-12-27: "query: " / "passage: ", the mean of the text's
+# tokens, bfloat16 as its weights are stored); unset, everything is harrier's
+DENSE_PASSAGE_PREFIX = os.getenv("DENSE_PASSAGE_PREFIX", "")
+DENSE_POOL = "mean" if os.getenv("DENSE_POOL", "last").strip().lower() == "mean" else "last"
+DENSE_DTYPE = os.getenv("DENSE_DTYPE", "").strip()
+# ---- a second reranker (optional): asked for by its name in /v1/rerank's `model`; the first answers everything else
+RR2_PATH = os.getenv("RERANK2_MODEL_PATH", "/models/Nemotron-3.5-Rerank-1B-BF16")
+RR2_NAME = os.getenv("RERANK2_MODEL_NAME") or os.path.basename(RR2_PATH.rstrip("/"))
+RR2_ENABLED = (os.getenv("EMBED_BACKEND", "torch").strip().lower() != "openvino"
+               and os.getenv("RERANK2_ENABLED", "false").lower() in ("1", "true", "yes"))
+RR2_TOKEN_BUDGET = int(os.getenv("RERANK2_TOKEN_BUDGET") or RR_TOKEN_BUDGET)
+# its precision on the GPU: the checkpoint's own is bfloat16, whose 8 significant bits move a score by ~0.005 against
+# float32 - in a model whose scores of a question's passages lie within ~0.6 of each other, enough to change which 8
+# of 40 come first (the same 8 as float32 in 195 of 414 questions) - but not how many questions get every passage
+# they need (320 against float32's 321), so bfloat16 stays. NOT float16: 195 of 15,041 pairs of Cortex's domains came
+# out infinite (overflow), though it agrees with float32 elsewhere; float32 itself is 3.7x slower and 7-9 GB.
+# Measured 2026-12-27, the ArcadeDB lab
+RR2_DTYPE = (os.getenv("RERANK2_DTYPE") or "bfloat16").strip()
+RR2_TEXT_ONLY = os.getenv("RERANK2_TEXT_ONLY", "true").strip().lower() not in ("0", "false", "no", "off")
+RR_IDLE_UNLOAD = max(0, int(os.getenv("RERANK_IDLE_UNLOAD_SECONDS") or 0)) if RR2_ENABLED else 0
+_rr_used = [time.monotonic()]         # when the first reranker last scored (RERANK_IDLE_UNLOAD_SECONDS)
+RR2_CAL_PATH = os.getenv("RERANK2_CALIBRATION") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "calibration", RR2_NAME + ".json")
 _RR_POOL = ThreadPoolExecutor(1, thread_name_prefix="rerank")
 _EM_POOL = ThreadPoolExecutor(EMBED_CONCURRENCY, thread_name_prefix="embed")
+# the second dense model has its own worker: a domain being filled with its vectors (Cortex kbase/legs.py) must not
+# hold up the searches' requests to bge-m3 when EMBED_CONCURRENCY is 1; each model still runs one request at a time
+_DN_POOL = ThreadPoolExecutor(1, thread_name_prefix="dense")
 _EM_DTYPE = _dtype(EM_DEVICE)
 
 # Started by a lease's release (the process re-executed itself, _reexec): the models stay in host memory and the GPU is
@@ -184,12 +244,68 @@ def _rr_build(device: str):
     return m
 
 
+def _rr2_dtype(device: str):
+    return torch.float32 if device == "cpu" and DEVICE == "cpu" else getattr(torch, RR2_DTYPE)
+
+
+def _rr2_build(device: str):
+    """The second reranker and its tokenizer read from disk onto `device`, in bfloat16 as its weights are stored (also
+    in host memory while the GPU is lent out, so it goes back to the card as it was). Its model code is the folder's own
+    (trust_remote_code: the checkpoint's classification head); the tokenizer alone, not the card's processor, which
+    also wants an image library for the pictures this service never scores."""
+    global _rr2_tok
+    if _rr2_tok is None:
+        _rr2_tok = AutoTokenizer.from_pretrained(RR2_PATH)
+    m = AutoModelForSequenceClassification.from_pretrained(RR2_PATH, trust_remote_code=True, dtype=_rr2_dtype(device))
+    if RR2_TEXT_ONLY:
+        # the picture encoder and its projector, which a text pair never runs: ~790 MiB of the card, no score changed
+        # (measured on 120 questions of Cortex's domains, 2026-12-27)
+        for part in ("vision_tower", "multi_modal_projector"):
+            if getattr(getattr(m, "model", None), part, None) is not None:
+                setattr(m.model, part, None)
+    m = m.to(device).eval()
+    _trim()
+    return m
+
+
+def _rr2_calibration():
+    """(xs, ys) of RERANK2_CALIBRATION, or None: no file, raw scores answered."""
+    if not (RR2_ENABLED and os.path.isfile(RR2_CAL_PATH)):
+        return None
+    import json
+    d = json.load(open(RR2_CAL_PATH, encoding="utf-8"))
+    xs, ys = [float(v) for v in d["x"]], [float(v) for v in d["y"]]
+    if len(xs) < 2 or len(xs) != len(ys) or any(a >= b for a, b in zip(xs, xs[1:])) or any(a >= b for a, b in zip(ys, ys[1:])):
+        raise ValueError(f"{RR2_CAL_PATH}: x and y must both rise, the same number of each")
+    return xs, ys
+
+
+_RR2_CAL = _rr2_calibration()
+
+
+def _calibrated(score: float) -> float:
+    """The second reranker's raw score on the first's scale (RERANK2_CALIBRATION): straight lines between the points,
+    the first and the last line carried on beyond the ends. Two different scores never become the same one, so the
+    order is kept (a caller sorts by this number)."""
+    if _RR2_CAL is None:
+        return score
+    xs, ys = _RR2_CAL
+    k = min(max(bisect.bisect_right(xs, score), 1), len(xs) - 1)
+    return ys[k - 1] + (ys[k] - ys[k - 1]) * (score - xs[k - 1]) / (xs[k] - xs[k - 1])
+
+
 _t = time.time()
 _rr_tok = None                        # loaded with the reranker (_rr_tokenizer)
 # unloaded (Ranker = Fusion): not loaded at all - read from disk when it is turned on or asked for (_rr_set, _rr_score)
-_rr_model = None if _RR["state"] == "unloaded" else _rr_build(_RR_START)
-print(f"[emb-srv] reranker {'ready' if _rr_model is not None else 'not loaded (unloaded)'} in {time.time()-_t:.1f}s "
+_rr_model = None if (_RR["state"] == "unloaded" or RR_IDLE_UNLOAD) else _rr_build(_RR_START)
+print(f"[emb-srv] reranker {'ready' if _rr_model is not None else 'not loaded (' + ('read when asked for' if RR_IDLE_UNLOAD and _RR['state'] != 'unloaded' else 'unloaded') + ')'} in {time.time()-_t:.1f}s "
       f"(max_len={RR_MAXLEN} max_batch={RR_MAXBATCH} window={RR_WINDOW*1000:.0f}ms)", flush=True)
+_rr2_tok = _rr2_model = None          # the second reranker: loaded and dropped with the first (_rr_set)
+if RR2_ENABLED and _RR["state"] != "unloaded":
+    _t = time.time()
+    _rr2_model = _rr2_build(_RR_START)
+    print(f"[emb-srv] second reranker {RR2_NAME} ready in {time.time()-_t:.1f}s on {_RR_START} "
+          f"({'scores on the first reranker scale: ' + RR2_CAL_PATH if _RR2_CAL else 'raw scores: no calibration file'})", flush=True)
 
 _em_tok = _em_model = _sparse_linear = None
 if EMBED_ENABLED:
@@ -212,6 +328,21 @@ elif EMBED_ENABLED:
     del sd
     _trim()                            # the host copy the weights were read into, now that they are on the GPU
     print(f"[emb-srv] bge-m3 (dense+sparse) ready in {time.time()-_t:.1f}s on {_EM_START}", flush=True)
+
+
+def _dn_dtype(device: str):
+    """The second dense model's precision on `device`: DENSE_DTYPE on a GPU when set, else the embedder's."""
+    return getattr(torch, DENSE_DTYPE) if DENSE_DTYPE and device != "cpu" else _dtype(device)
+
+
+_dn_tok = _dn_model = None
+if DENSE_ENABLED:
+    _t = time.time()
+    _dn_tok = AutoTokenizer.from_pretrained(DENSE_PATH, padding_side="left")
+    _dn_model = AutoModel.from_pretrained(DENSE_PATH, dtype=_dn_dtype(EM_DEVICE)).to(_EM_START).eval()
+    _trim()
+    print(f"[emb-srv] {DENSE_NAME} (dense, {DENSE_POOL} pooling, {str(_dn_dtype(EM_DEVICE)).split('.')[-1]}) ready in "
+          f"{time.time()-_t:.1f}s on {_EM_START}", flush=True)
 
 
 # ==== GPU memory given back when idle =====================================
@@ -242,10 +373,14 @@ def _models_to(host: bool) -> None:
     with _rr_lock:
         if _rr_model is not None:                      # unloaded: there is no reranker to move
             _rr_model.to("cpu" if host else DEVICE)
+        if _rr2_model is not None:
+            _rr2_model.to("cpu" if host else DEVICE)
     if _em_model is not None and EM_DEVICE != "cpu":
         em_dev = "cpu" if host else EM_DEVICE
         _em_model.to(em_dev)
         _sparse_linear.to(em_dev)
+        if _dn_model is not None:
+            _dn_model.to(em_dev)
     gc.collect()
     for a in _accelerators():
         a.empty_cache()
@@ -379,16 +514,20 @@ def _rr_set(state: str) -> dict:
     """The reranker read from disk onto its device ("loaded"; into host memory while the GPU is lent out) or dropped
     ("unloaded": neither the card nor host memory holds it - it was moved to host memory until 2026-11-29, ~2 GB of
     the laptop's RAM for a model not in use, Cortex register #740)."""
-    global _rr_model, _rr_tok
+    global _rr_model, _rr_tok, _rr2_model, _rr2_tok
     with _rr_lock:
         if state != _RR["state"]:
             _t = time.time()
             before = _reserved()
             if state == "loaded":
-                _rr_model = _rr_build("cpu" if _lease["state"] == "released" else DEVICE)
+                if not RR_IDLE_UNLOAD:                  # else read when a request asks for it (_rr_score)
+                    _rr_model = _rr_build("cpu" if _lease["state"] == "released" else DEVICE)
+                if RR2_ENABLED:
+                    _rr2_model = _rr2_build("cpu" if _lease["state"] == "released" else DEVICE)
             else:
                 _rr_model = None
                 _rr_tok = None
+                _rr2_model = _rr2_tok = None
                 gc.collect()
                 for a in _accelerators():
                     a.empty_cache()
@@ -430,6 +569,8 @@ def _em_set(where: str) -> dict:
                 dtype = _dtype(target)
                 _em_model.to(target, dtype=dtype)
                 _sparse_linear.to(target, dtype=dtype)
+                if _dn_model is not None:
+                    _dn_model.to(target, dtype=_dn_dtype(target))
                 was, EM_DEVICE, _EM_DTYPE = EM_DEVICE, target, dtype
                 gc.collect()
                 for a in [getattr(torch, d) for d in ("cuda", "xpu") if hasattr(torch, d) and getattr(torch, d).is_available()]:
@@ -443,6 +584,7 @@ def _em_set(where: str) -> dict:
 
 def _models_state() -> dict:
     return {"reranker": {"state": _RR["state"], "device": DEVICE}, "embedder": {"device": EM_DEVICE, "enabled": EMBED_ENABLED},
+            "dense_model": DENSE_NAME if DENSE_ENABLED else None, "reranker2": RR2_NAME if RR2_ENABLED else None,
             "accelerator": _gpu(), "backend": "openvino" if OV else "torch", "backends": _BACKENDS,
             "restarting": _restarting[0], "gpu_mib": round(_reserved() / 2**20)}
 
@@ -460,11 +602,30 @@ async def _gpu_watch():
             until = _lease["until"]
             if until and time.time() > until:
                 await asyncio.get_running_loop().run_in_executor(None, _lease_load, "the lease lapsed")
+            if RR_IDLE_UNLOAD and _rr_model is not None and time.monotonic() - _rr_used[0] >= RR_IDLE_UNLOAD:
+                await asyncio.get_running_loop().run_in_executor(None, _rr_idle_drop)
             if (_GPU["release_when_idle"] and not _gpu_released[0] and not _gpu_busy[0]
                     and time.monotonic() - _gpu_last[0] >= _GPU["idle_seconds"]):
                 await asyncio.get_running_loop().run_in_executor(None, _gpu_release)
         except Exception as e:  # noqa: BLE001 - the watcher never dies
             print(f"[emb-srv] gpu memory: release failed: {type(e).__name__}: {e}", flush=True)
+
+
+def _rr_idle_drop() -> None:
+    """The first reranker dropped after RERANK_IDLE_UNLOAD_SECONDS without a request to it; the next one reads it back."""
+    global _rr_model, _rr_tok
+    with _rr_lock:
+        if _rr_model is None or time.monotonic() - _rr_used[0] < RR_IDLE_UNLOAD:
+            return
+        before = _reserved()
+        _rr_model = None
+        _rr_tok = None
+        gc.collect()
+        for a in _accelerators():
+            a.empty_cache()
+        _trim()
+        print(f"[emb-srv] first reranker dropped after {RR_IDLE_UNLOAD} s without a request "
+              f"({(before - _reserved()) / 2**20:.0f} MiB of the card given back)", flush=True)
 
 
 def _gpu_state() -> dict:
@@ -499,15 +660,39 @@ def _groups(lengths: List[int], budget: int) -> List[List[int]]:
 # ==== reranker: dynamic micro-batching =====================================
 @_gpu_work
 @torch.inference_mode()
-def _rr_score(pairs: List[List[str]]) -> List[float]:
-    global _rr_model
+def _rr_score(pairs: List[List[str]], second: bool = False) -> List[float]:
+    """Each pair's score by the first reranker, or by the second (`second`): its raw scores - the caller calibrates."""
+    global _rr_model, _rr2_model
     with _rr_lock:
         if _RR["state"] == "unloaded":               # asked for while unloaded: read from disk onto its device (and
             _t = time.time()                         # said, so a use that still calls it under Fusion shows in the log)
-            _rr_model = _rr_build(DEVICE)
+            if not RR_IDLE_UNLOAD:
+                _rr_model = _rr_build(DEVICE)
+            if RR2_ENABLED:
+                _rr2_model = _rr2_build(DEVICE)
             _RR["state"] = "loaded"
             print(f"[emb-srv] reranker loaded back by a request ({time.time() - _t:.1f}s)", flush=True)
+        if not second and _rr_model is None:         # RERANK_IDLE_UNLOAD_SECONDS: the first reranker, read when asked for
+            _t = time.time()
+            _rr_model = _rr_build(DEVICE)
+            print(f"[emb-srv] first reranker read from disk for a request ({time.time() - _t:.1f}s)", flush=True)
+        if not second:
+            _rr_used[0] = time.monotonic()
         _RR_RAN[0] = True
+        if second:
+            # a pair as the checkpoint's own template writes it ("query: ..", then "passage: .."), without start or
+            # end token, as that template says: the card's two example scores are reproduced this way (-3.5283 and
+            # -3.7472 against the card's -3.5257 and -3.7509, the ArcadeDB lab, 2026-12-27)
+            texts = [_rr2_tok.apply_chat_template([{"role": "query", "content": [{"type": "text", "text": q}]},
+                                                   {"role": "document", "content": [{"type": "text", "text": d}]}],
+                                                  tokenize=False, add_generation_prompt=False) for q, d in pairs]
+            ids = _rr2_tok(texts, add_special_tokens=False, truncation=True, max_length=RR_MAXLEN)["input_ids"]
+            scores2: List[float] = [0.0] * len(pairs)
+            for g in _groups([len(x) for x in ids], RR2_TOKEN_BUDGET):
+                inp = _rr2_tok.pad({"input_ids": [ids[i] for i in g]}, return_tensors="pt").to(DEVICE)
+                for i, s in zip(g, _rr2_model(**inp).logits.view(-1).float().cpu().tolist()):
+                    scores2[i] = s
+            return scores2
         enc = _rr_tok(pairs, truncation=True, max_length=RR_MAXLEN)
         scores: List[float] = [0.0] * len(pairs)
         for g in _groups([len(x) for x in enc["input_ids"]], RR_TOKEN_BUDGET):
@@ -523,9 +708,10 @@ def _rr_score(pairs: List[List[str]]) -> List[float]:
 
 
 class _Job:
-    __slots__ = ("pairs", "future")
-    def __init__(self, query, docs, loop):
+    __slots__ = ("pairs", "future", "second")
+    def __init__(self, query, docs, loop, second=False):
         self.pairs = [[query, d] for d in docs]
+        self.second = second             # scored by the second reranker
         self.future = loop.create_future()
 
 
@@ -546,24 +732,28 @@ async def _batcher():
             except asyncio.TimeoutError:
                 break
             jobs.append(nxt); n += len(nxt.pairs)
-        flat: List[List[str]] = []; spans = []
-        for j in jobs:
-            spans.append((j, len(flat), len(flat) + len(j.pairs))); flat.extend(j.pairs)
-        try:
-            # every pair at once: _rr_score sorts them all by length and runs them in groups within the token budget.
-            # In slices of RERANK_MAX_BATCH, each sorted alone, short and long passages shared padded forwards: a search
-            # over 13 domains (6,168 passages, 2.8 M tokens) took 29.7 s that way and 18.2 s sorted together, same
-            # scores to half-precision noise (largest difference 0.012, the same first 40 in the same order; 2026-11-15)
-            scores = await loop.run_in_executor(_RR_POOL, _rr_score, flat)
-        except Exception as e:  # noqa: BLE001 - this batch's requests fail; the batcher carries on
-            print(f"[emb-srv] rerank batch failed: {type(e).__name__}: {e}", flush=True)
-            for j in jobs:
+        for second in (False, True):               # each reranker scores the requests that asked for it
+            mine = [j for j in jobs if j.second == second]
+            if not mine:
+                continue
+            flat: List[List[str]] = []; spans = []
+            for j in mine:
+                spans.append((j, len(flat), len(flat) + len(j.pairs))); flat.extend(j.pairs)
+            try:
+                # every pair at once: _rr_score sorts them all by length and runs them in groups within the token budget.
+                # In slices of RERANK_MAX_BATCH, each sorted alone, short and long passages shared padded forwards: a search
+                # over 13 domains (6,168 passages, 2.8 M tokens) took 29.7 s that way and 18.2 s sorted together, same
+                # scores to half-precision noise (largest difference 0.012, the same first 40 in the same order; 2026-11-15)
+                scores = await loop.run_in_executor(_RR_POOL, _rr_score, flat, second)
+            except Exception as e:  # noqa: BLE001 - this batch's requests fail; the batcher carries on
+                print(f"[emb-srv] rerank batch failed: {type(e).__name__}: {e}", flush=True)
+                for j in mine:
+                    if not j.future.done():
+                        j.future.set_exception(e)
+                continue
+            for j, a, b in spans:
                 if not j.future.done():
-                    j.future.set_exception(e)
-            continue
-        for j, a, b in spans:
-            if not j.future.done():
-                j.future.set_result(scores[a:b])
+                    j.future.set_result(scores[a:b])
 
 
 # ==== embeddings ===========================================================
@@ -587,6 +777,40 @@ def _embed(texts: List[str], dense: bool, sparse: bool):
             if sparse:
                 sparse_out[i] = sp[j]
     return vectors, sparse_out
+
+
+@_gpu_work
+@torch.inference_mode()
+def _dense(texts: List[str], query: bool) -> List[List[float]]:
+    """The second model's vectors, in the texts' order: the last token's state, L2-normalised (the padding is on the
+    left, so that token is the last position of every row) - or the mean of the text's tokens (DENSE_POOL=mean); a
+    question is given the model's instruction first, a passage DENSE_PASSAGE_PREFIX when one is set. In groups of
+    similar length within DENSE_TOKEN_BUDGET padded tokens."""
+    prefix = DENSE_QUERY_PREFIX if query else DENSE_PASSAGE_PREFIX
+    if prefix:
+        texts = [prefix + x for x in texts]
+    ids = _dn_tok(texts, truncation=True, max_length=EM_MAXLEN)["input_ids"]
+    vectors = [None] * len(texts)
+    for g in _groups([len(x) for x in ids], DENSE_TOKEN_BUDGET):
+        inp = _dn_tok.pad({"input_ids": [ids[i] for i in g]}, return_tensors="pt").to(EM_DEVICE)
+        hidden = _dn_model(**inp).last_hidden_state
+        if DENSE_POOL == "mean":                         # the mean of the text's own tokens, the padding left out
+            mask = inp["attention_mask"][..., None].bool()
+            last = hidden.float().masked_fill(~mask, 0.0).sum(dim=1) / mask.sum(dim=1)
+        else:
+            last = hidden[:, -1]
+        for i, v in zip(g, torch.nn.functional.normalize(last.float(), p=2, dim=-1).cpu().tolist()):
+            vectors[i] = v
+    return vectors
+
+
+def _embed_with(texts: List[str], dense: bool, sparse: bool, dense_model: Optional[str], query: bool):
+    """/embed's work: bge-m3's dense and sparse, or - `dense_model` naming the second model - its dense vectors with
+    bge-m3's sparse weights."""
+    if not dense_model or dense_model == "bge-m3":
+        return _embed(texts, dense, sparse)
+    vectors = _dense(texts, query) if dense else None
+    return vectors, (_embed(texts, False, True)[1] if sparse else None)
 
 
 def _embed_batch_ov(ids, mask, dense: bool, sparse: bool):
@@ -666,6 +890,8 @@ class EmbedRequest(BaseModel):
     texts: List[str]
     dense: bool = True
     sparse: bool = False
+    dense_model: Optional[str] = None    # the second dense model's name (DENSE_MODEL_NAME); none or "bge-m3": bge-m3's
+    query: bool = False                  # the texts are search questions: the second model gives them its instruction
 
 
 @app.post("/v1/rerank")
@@ -673,9 +899,20 @@ async def rerank(req: RerankRequest):
     if not req.documents:
         return {"model": req.model or "bge-reranker-v2-m3", "object": "list",
                 "usage": {"prompt_tokens": 0, "total_tokens": 0}, "results": []}
-    job = _Job(req.query, req.documents, asyncio.get_running_loop())
+    second = req.model == RR2_NAME
+    if second and not RR2_ENABLED:
+        raise HTTPException(503, f"{RR2_NAME} is not loaded (set RERANK2_ENABLED=true; PyTorch engine only)")
+    job = _Job(req.query, req.documents, asyncio.get_running_loop(), second)
     await _queue.put(job)
     scores = await job.future
+    if second:
+        # the second reranker's scores on the first's scale (_calibrated): what callers compare with their numbers
+        ranked = sorted(enumerate(scores), key=lambda p: -p[1])
+        if req.top_n:
+            ranked = ranked[:req.top_n]
+        return {"model": RR2_NAME, "object": "list", "usage": {"prompt_tokens": 0, "total_tokens": 0},
+                "calibrated": _RR2_CAL is not None,
+                "results": [{"index": i, "relevance_score": _calibrated(s), "raw_score": s} for i, s in ranked]}
     ranked = sorted(enumerate(scores), key=lambda p: -p[1])
     if req.top_n:
         ranked = ranked[:req.top_n]
@@ -690,8 +927,17 @@ async def embed(req: EmbedRequest):
         raise HTTPException(503, "embeddings disabled (set EMBED_ENABLED=true)")
     if not req.texts:
         return {"vectors": [], "sparse": []}
-    vectors, sparse = await asyncio.get_running_loop().run_in_executor(_EM_POOL, _embed, req.texts, req.dense, req.sparse)
-    resp = {}
+    if req.dense_model and req.dense_model != "bge-m3":
+        if req.dense_model != DENSE_NAME:
+            raise HTTPException(400, f"dense_model: bge-m3{' or ' + DENSE_NAME if DENSE_ENABLED else ''}")
+        if not DENSE_ENABLED:
+            raise HTTPException(503, f"{DENSE_NAME} is not loaded (set DENSE_ENABLED=true; PyTorch engine only)")
+    second = bool(req.dense_model) and req.dense_model != "bge-m3"
+    vectors, sparse = await asyncio.get_running_loop().run_in_executor(_DN_POOL if second else _EM_POOL, _embed_with, req.texts,
+                                                                       req.dense, req.sparse, req.dense_model, req.query)
+    # which model the dense vectors are of: a caller that asked for the second model checks it (a server from before
+    # it ignores the field and answers with bge-m3's - Cortex kbase/legs.py)
+    resp = {"dense_model": DENSE_NAME if second else "bge-m3"}
     if req.dense:
         resp["vectors"] = vectors
     if req.sparse:
@@ -784,5 +1030,7 @@ async def models_set(body: Models):
 def health():
     return {"status": "ok", "device": DEVICE, "backend": "openvino" if OV else "torch", "rerank_model": RR_PATH, "rerank_state": _RR["state"],
             "rerank_max_batch": RR_MAXBATCH, "embed_enabled": EMBED_ENABLED,
-            "embed_model": EM_PATH if EMBED_ENABLED else None,
+            "embed_model": EM_PATH if EMBED_ENABLED else None, "dense_model": DENSE_NAME if DENSE_ENABLED else None,
+            "rerank2_model": RR2_NAME if RR2_ENABLED else None, "rerank2_calibrated": _RR2_CAL is not None,
+            "rerank_on_card": _rr_model is not None, "rerank_idle_unload_seconds": RR_IDLE_UNLOAD,
             "embed_device": EM_DEVICE if EMBED_ENABLED else None}

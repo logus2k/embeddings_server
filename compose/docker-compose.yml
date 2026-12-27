@@ -41,6 +41,28 @@ services:
       EMBED_DEVICE: "${EMBED_DEVICE:-cuda}"
       EMBED_MODEL_PATH: /models/bge-m3
       EMBED_CONCURRENCY: "${EMBED_CONCURRENCY:-1}"   # /embed requests computed at once (app.py); one on the GPU
+      # a second, dense-only embedding model beside bge-m3 (cortex register #898: harrier-oss-v1-0.6b, the dense leg of
+      # Cortex's search; bge-m3 keeps the sparse leg and every score). Off unless this machine's .env sets
+      # DENSE_ENABLED=true - PyTorch engine only, ~1.2 GB of weights in half precision on the card
+      DENSE_ENABLED: "${DENSE_ENABLED:-false}"
+      DENSE_MODEL_PATH: "${DENSE_MODEL_PATH:-/models/harrier-oss-v1-0.6b}"
+      # another second model's own way (app.py): nvidia/Nemotron-3-Embed-1B-BF16 (2026-12-27; 2,048 dimensions, ~2.3 GB
+      # on the card) is DENSE_MODEL_PATH=/models/Nemotron-3-Embed-1B-BF16, DENSE_QUERY_PREFIX="query: ",
+      # DENSE_PASSAGE_PREFIX="passage: ", DENSE_POOL=mean, DENSE_DTYPE=bfloat16 in this machine's .env; unset = harrier's
+      DENSE_QUERY_PREFIX: "${DENSE_QUERY_PREFIX:-}"
+      DENSE_PASSAGE_PREFIX: "${DENSE_PASSAGE_PREFIX:-}"
+      DENSE_POOL: "${DENSE_POOL:-last}"
+      DENSE_DTYPE: "${DENSE_DTYPE:-}"
+      # a second reranker beside bge-reranker-v2-m3, asked for by its name in /v1/rerank's `model` (Cortex's search:
+      # CORTEX_KB_RERANK_MODEL); every other request is bge's, as before. nvidia/Nemotron-3.5-Rerank-1B-BF16: ~3 GB on
+      # the card, its scores answered on bge's logit scale (calibration/). Off unless .env sets RERANK2_ENABLED=true
+      RERANK2_ENABLED: "${RERANK2_ENABLED:-false}"
+      RERANK2_MODEL_PATH: "${RERANK2_MODEL_PATH:-/models/Nemotron-3.5-Rerank-1B-BF16}"
+      RERANK2_TOKEN_BUDGET: "${RERANK2_TOKEN_BUDGET:-}"
+      RERANK2_DTYPE: "${RERANK2_DTYPE:-}"            # bfloat16 (the checkpoint's) or float32; float16 overflows (app.py)
+      # with the second reranker: bge's is read from disk only when a request asks for it, and dropped after this many
+      # seconds without one (0: always loaded) - its ~1.1 GB of the card held only while one of its callers is active
+      RERANK_IDLE_UNLOAD_SECONDS: "${RERANK_IDLE_UNLOAD_SECONDS:-0}"
       # the /admin routes' bearer token (Cortex sends it: CORTEX_EMBED_ADMIN_TOKEN); empty = open. /admin/gpu-memory (idle
       # release) and /admin/release + /admin/load (the lease: both models to host RAM while Cortex renders a movie)
       ADMIN_TOKEN: "${EMBEDDINGS_ADMIN_TOKEN:-}"
@@ -48,6 +70,9 @@ services:
       # its own models (data/models, beside this compose folder; cortex/deploy/install.sh downloads them)
       - ../data/models/bge-reranker-v2-m3:/models/bge-reranker-v2-m3:ro
       - ../data/models/bge-m3:/models/bge-m3:ro
+      - ../data/models/harrier-oss-v1-0.6b:/models/harrier-oss-v1-0.6b:ro      # read only with DENSE_ENABLED
+      - ../data/models/Nemotron-3-Embed-1B-BF16:/models/Nemotron-3-Embed-1B-BF16:ro          # when DENSE_MODEL_PATH names it
+      - ../data/models/Nemotron-3.5-Rerank-1B-BF16:/models/Nemotron-3.5-Rerank-1B-BF16:ro    # read only with RERANK2_ENABLED
     ports:
       - "8601:8600"                   # host debug; app uses embeddings-server:8600 on the network
     networks:
