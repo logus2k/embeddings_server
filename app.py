@@ -362,7 +362,10 @@ _rr_model = None if (_RR["state"] == "unloaded" or RR_IDLE_UNLOAD) else _rr_buil
 print(f"[emb-srv] reranker {'ready' if _rr_model is not None else 'not loaded (' + ('read when asked for' if RR_IDLE_UNLOAD and _RR['state'] != 'unloaded' else 'unloaded') + ')'} in {time.time()-_t:.1f}s "
       f"(max_len={RR_MAXLEN} max_batch={RR_MAXBATCH} window={RR_WINDOW*1000:.0f}ms)", flush=True)
 _rr2_tok = _rr2_model = None          # the second reranker: loaded and dropped with the first (_rr_set)
-if RR2_ENABLED and _RR["state"] != "unloaded":
+# RERANK2_IDLE_UNLOAD_SECONDS: compiled by the first request that asks for it, never ahead of one (_rr_score) - at
+# start or when Cortex's Ranker turns the rerankers on it took ~2.5 GB of the laptop's shared memory beside the chat
+# model before any question (measured there, 2026-12-29)
+if RR2_ENABLED and _RR["state"] != "unloaded" and not RR2_IDLE_UNLOAD:
     _t = time.time()
     _rr2_model = _rr2_build(_RR_START)
     print(f"[emb-srv] second reranker {RR2_NAME} ready in {time.time()-_t:.1f}s on {_RR_START} "
@@ -617,7 +620,7 @@ def _rr_set(state: str) -> dict:
             if state == "loaded":
                 if not RR_IDLE_UNLOAD:                  # else read when a request asks for it (_rr_score)
                     _rr_model = _rr_build("cpu" if _lease["state"] == "released" else DEVICE)
-                if RR2_ENABLED:
+                if RR2_ENABLED and not RR2_IDLE_UNLOAD:     # else compiled when a request asks for it (_rr_score)
                     _rr2_model = _rr2_build("cpu" if _lease["state"] == "released" else DEVICE)
             else:
                 _rr_model = None
@@ -838,7 +841,7 @@ def _rr_score(pairs: List[List[str]], second: bool = False) -> List[float]:
             _t = time.time()                         # said, so a use that still calls it under Fusion shows in the log)
             if not RR_IDLE_UNLOAD:
                 _rr_model = _rr_build(DEVICE)
-            if RR2_ENABLED:
+            if RR2_ENABLED and not RR2_IDLE_UNLOAD:
                 _rr2_model = _rr2_build(DEVICE)
             _RR["state"] = "loaded"
             print(f"[emb-srv] reranker loaded back by a request ({time.time() - _t:.1f}s)", flush=True)
@@ -846,6 +849,10 @@ def _rr_score(pairs: List[List[str]], second: bool = False) -> List[float]:
             _t = time.time()
             _rr_model = _rr_build(DEVICE)
             print(f"[emb-srv] first reranker read from disk for a request ({time.time() - _t:.1f}s)", flush=True)
+        if second and _rr2_model is None:            # RERANK2_IDLE_UNLOAD_SECONDS: the second one, when asked for
+            _t = time.time()
+            _rr2_model = _rr2_build(DEVICE)
+            print(f"[emb-srv] second reranker {RR2_NAME} read from disk for a request ({time.time() - _t:.1f}s)", flush=True)
         if not second:
             _rr_used[0] = time.monotonic()
         else:
