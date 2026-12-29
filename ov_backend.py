@@ -65,15 +65,17 @@ class Model:
 
     def check(self) -> dict | None:
         """The compiled model against what PyTorch answered in float32 for the folder's check.json (ov_export.py): each
-        row alone and all rows padded together. {"worst": the largest difference, "measure": what it is, "finite":
+        row alone and the rows padded together (those named in "together_rows" when it is there: a very long row is
+        checked alone). {"worst": the largest difference, "measure": what it is, "finite":
         every number finite} - an embedder's difference is 1 - cosine, a reranker's is between raw scores. None: no
         check.json in the folder."""
         path = os.path.join(self.folder, "check.json")
         if not os.path.exists(path):
             return None
         c = json.load(open(path, encoding="utf-8"))
-        rows, width = c["rows"], max(len(r) for r in c["rows"])
-        got_alone = [self.run(np.array([r]), np.ones((1, len(r)), dtype=np.int64))[0] for r in rows]
+        got_alone = [self.run(np.array([r]), np.ones((1, len(r)), dtype=np.int64))[0] for r in c["rows"]]
+        rows = [c["rows"][i] for i in c["together_rows"]] if "together_rows" in c else c["rows"]   # ov_export.py
+        width = max(len(r) for r in rows)
         left = c.get("padding_side") == "left"
         ids = np.full((len(rows), width), c["pad_token_id"], dtype=np.int64)
         mask = np.zeros((len(rows), width), dtype=np.int64)

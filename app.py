@@ -210,6 +210,15 @@ if DENSE_ENABLED and OV and not os.path.exists(os.path.join(DENSE_OV, "model.xml
 # the model card's own instruction for a search question (its web_search_query prompt); a passage gets none
 DENSE_QUERY_PREFIX = os.getenv("DENSE_QUERY_PREFIX") or "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: "
 DENSE_TOKEN_BUDGET = int(os.getenv("DENSE_TOKEN_BUDGET", "12000"))
+# A device that refuses one allocation above a size (an Intel Arc: 1 GiB) is bound by a group's attention, count x
+# longest^2 x heads x bytes a number, not by its padded tokens: the Arc's refusals were exactly 24 heads x 2 bytes x
+# count x longest^2 (2,894,916,288 bytes for one text of 7,766 tokens; register #936). DENSE_SQUARE_BUDGET bounds count x
+# longest^2 of a group (0: no such bound; 22,000,000 keeps 16-bit under 1 GiB) - a text above it alone is still tried.
+DENSE_SQUARE_BUDGET = int(os.getenv("DENSE_SQUARE_BUDGET") or 0)
+# A text the card refuses alone, run on the processor by a second copy of the model: OFF unless asked for. That copy
+# and its 32-bit attention take memory the machine may not have - 5.4 GB more for a text of 7,766 tokens on the laptop,
+# which starved everything else in its 11 GB (2026-12-29). Off: the request fails and says the text's length.
+DENSE_CPU_FALLBACK = os.getenv("DENSE_CPU_FALLBACK", "false").strip().lower() in ("1", "true", "yes")
 # another model's own way (nvidia/Nemotron-3-Embed-1B-BF16, 2026-12-27: "query: " / "passage: ", the mean of the text's
 # tokens, bfloat16 as its weights are stored); unset, everything is harrier's
 DENSE_PASSAGE_PREFIX = os.getenv("DENSE_PASSAGE_PREFIX", "")
@@ -816,14 +825,15 @@ def _gpu_state() -> dict:
             "token_budget": {"rerank": RR_TOKEN_BUDGET, "embed": EM_TOKEN_BUDGET}}
 
 
-def _groups(lengths: List[int], budget: int) -> List[List[int]]:
+def _groups(lengths: List[int], budget: int, square: int = 0) -> List[List[int]]:
     """The indices in groups of similar length whose padded size (count x longest) stays within `budget` - a text longer
-    than the budget alone in its group."""
+    than the budget alone in its group. square: count x longest^2 stays within it too (DENSE_SQUARE_BUDGET)."""
     order = sorted(range(len(lengths)), key=lambda i: lengths[i])
     out: List[List[int]] = []
     group: List[int] = []
     for i in order:
-        if group and (len(group) + 1) * lengths[i] > budget:      # sorted: this one is the group's longest
+        n = len(group) + 1                                        # sorted: this one is the group's longest
+        if group and (n * lengths[i] > budget or (square and n * lengths[i] * lengths[i] > square)):
             out.append(group)
             group = []
         group.append(i)
@@ -989,6 +999,10 @@ def _dn_run_ov(ids: list, g: List[int]):
         yield from _dn_run_ov(ids, g[:half])
         yield from _dn_run_ov(ids, g[half:])
         return
+    if not DENSE_CPU_FALLBACK:
+        raise RuntimeError(f"{DENSE_NAME}: a text of {inp['input_ids'].shape[1]} tokens is more than {_dn_model.device} takes in "
+                           f"one piece ({why[:200]}); DENSE_CPU_FALLBACK=true runs such a text on the processor, at the cost "
+                           f"of several GB of memory while it does")
     yield g, _dn_cpu_run(inp["input_ids"], inp["attention_mask"])
 
 
@@ -1038,7 +1052,7 @@ def _dense(texts: List[str], query: bool) -> List[List[float]]:
         texts = [prefix + x for x in texts]
     ids = _dn_tok(texts, truncation=True, max_length=EM_MAXLEN)["input_ids"]
     vectors = [None] * len(texts)
-    for g in _groups([len(x) for x in ids], DENSE_TOKEN_BUDGET):
+    for g in _groups([len(x) for x in ids], DENSE_TOKEN_BUDGET, DENSE_SQUARE_BUDGET if OV else 0):
         if OV:                                           # the export answers the mean of each text's tokens (ov_export.py)
             for part, pooled in _dn_run_ov(ids, g):
                 pooled = pooled.astype(np.float32)

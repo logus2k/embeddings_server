@@ -30,7 +30,8 @@ class Card:
         return ids.sum(axis=1, keepdims=True).astype(np.float32)
 
 
-def fresh(most, cpu_most=10 ** 9):
+def fresh(most, cpu_most=10 ** 9, fallback=True):
+    app.DENSE_CPU_FALLBACK = fallback
     app._dn_tok, app._dn_model = Tok(), Card("GPU", most)
     app._dn_cpu_model = Card("CPU", cpu_most)
     return app._dn_model, app._dn_cpu_model
@@ -75,6 +76,24 @@ def test_a_refusal_on_the_processor_is_raised():
         assert len(app._dn_model.runs) == 1
     else:
         raise AssertionError("no error")
+
+
+def test_without_the_fallback_a_long_text_is_an_error_that_says_its_length():
+    card, cpu = fresh(most=20, fallback=False)
+    try:
+        answers(IDS, [0, 1, 2, 3])
+    except RuntimeError as e:
+        assert "40 tokens" in str(e) and "DENSE_CPU_FALLBACK" in str(e) and cpu.runs == []
+    else:
+        raise AssertionError("no error")
+
+
+def test_groups_within_the_square():
+    lengths = [10, 10, 10, 10, 100, 100, 300]
+    assert app._groups(lengths, 10 ** 6) == [[0, 1, 2, 3, 4, 5, 6]]
+    got = app._groups(lengths, 10 ** 6, square=20000)            # 2 x 100^2 fits, 3 x 300^2 does not
+    assert got == [[0, 1, 2, 3], [4, 5], [6]], got
+    assert all(len(g) * max(lengths[i] for i in g) ** 2 <= 20000 or len(g) == 1 for g in got)
 
 
 def test_another_error_is_not_retried():
