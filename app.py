@@ -70,6 +70,11 @@ Env:
                            score) are the limits. /health says where each runs and what its check found
   EMBED_IDLE_UNLOAD_SECONDS  openvino only: bge-m3 is compiled when a request asks for it and dropped after this many
                            seconds without one (0, the default: loaded at the start and kept)
+  DENSE_IDLE_UNLOAD_SECONDS / RERANK2_IDLE_UNLOAD_SECONDS  openvino only: the second dense model / the second
+                           reranker dropped after this many seconds without a request to it, compiled again (from
+                           OV_CACHE_DIR) by the next one (0, the default: kept). Each is still compiled and proven
+                           at the start. For a machine whose accelerator shares the host's memory with a local
+                           model (an Intel Arc: ~2.5 GB each)
 
 GPU memory given back when idle: PyTorch keeps the memory a batch needed reserved afterwards, at its peak (measured
 2026-10-15: 4,106 MiB held after a day of ingestion, ~1.5 GB of it free blocks). After GPU_RELEASE_IDLE_SECONDS (120)
@@ -181,6 +186,14 @@ EM_CPU_TOKEN_BUDGET = min(EM_TOKEN_BUDGET, int(os.getenv("EMBED_CPU_TOKEN_BUDGET
 EM_IDLE_UNLOAD = max(0, int(os.getenv("EMBED_IDLE_UNLOAD_SECONDS") or 0)) if OV else 0
 _em_lock = threading.Lock()           # bge-m3's load on demand: one at a time
 _em_used = [time.monotonic()]
+# OpenVINO only: the second dense model and the second reranker dropped after this many seconds without a request to
+# them, compiled again from the cache by the next one (0, the default: kept). Measured on the laptop's Arc 140V
+# (2026-12-29, Cortex register #929): each ~2.5 GB of memory the Arc shares with Windows; all four models beside the
+# local model left Windows 0.7-1.3 GB and it paged
+DN_IDLE_UNLOAD = max(0, int(os.getenv("DENSE_IDLE_UNLOAD_SECONDS") or 0)) if OV else 0
+RR2_IDLE_UNLOAD = max(0, int(os.getenv("RERANK2_IDLE_UNLOAD_SECONDS") or 0)) if OV else 0
+_dn_used = [time.monotonic()]
+_rr2_used = [time.monotonic()]
 # ---- a second dense model (optional): Cortex's dense leg since 2026-12-26 (microsoft/harrier-oss-v1-0.6b, 1,024
 # dimensions as bge-m3's; bge-m3 stays for the sparse leg). PyTorch only: no OpenVINO export of it yet.
 DENSE_PATH = os.getenv("DENSE_MODEL_PATH", "/models/harrier-oss-v1-0.6b")
@@ -422,11 +435,11 @@ def _models_to(host: bool) -> None:
         with _rr_lock:
             if _rr_model is not None:
                 _rr_model.unload() if host else _rr_model.load()
-            if _rr2_model is not None:
+            if _rr2_model is not None and (host or not RR2_IDLE_UNLOAD):     # dropped when idle: the next request compiles it
                 _rr2_model.unload() if host else _rr2_model.load()
         if _em_model is not None and EM_DEVICE != "cpu":
             _em_model.unload() if host else _em_model.load()
-        if _dn_model is not None and _dn_model.device != "CPU":
+        if _dn_model is not None and _dn_model.device != "CPU" and (host or not DN_IDLE_UNLOAD):
             _dn_model.unload() if host else _dn_model.load()
         _trim()
         return
@@ -682,9 +695,11 @@ def _ov_state() -> dict:
     if not OV:
         return {}
     def of(m):
-        return None if m is None else {"device": m.device, "precision": m.precision or "default", "check": m.checked}
+        return None if m is None else {"device": m.device, "precision": m.precision or "default", "check": m.checked,
+                                       "loaded": m.compiled is not None}
     return {"openvino": {"dense": of(_dn_model), "rerank2": of(_rr2_model),
-                         "embed_loaded": _em_model is not None, "embed_idle_unload_seconds": EM_IDLE_UNLOAD}}
+                         "embed_loaded": _em_model is not None, "embed_idle_unload_seconds": EM_IDLE_UNLOAD,
+                         "dense_idle_unload_seconds": DN_IDLE_UNLOAD, "rerank2_idle_unload_seconds": RR2_IDLE_UNLOAD}}
 
 
 def _lease_state() -> dict:
@@ -704,6 +719,10 @@ async def _gpu_watch():
                 await asyncio.get_running_loop().run_in_executor(None, _rr_idle_drop)
             if EM_IDLE_UNLOAD and _em_model is not None and time.monotonic() - _em_used[0] >= EM_IDLE_UNLOAD:
                 await asyncio.get_running_loop().run_in_executor(None, _em_idle_drop)
+            if DN_IDLE_UNLOAD and _dn_model is not None and time.monotonic() - _dn_used[0] >= DN_IDLE_UNLOAD:
+                await asyncio.get_running_loop().run_in_executor(None, _dn_idle_drop)
+            if RR2_IDLE_UNLOAD and _rr2_model is not None and time.monotonic() - _rr2_used[0] >= RR2_IDLE_UNLOAD:
+                await asyncio.get_running_loop().run_in_executor(None, _rr2_idle_drop)
             if (_GPU["release_when_idle"] and not _gpu_released[0] and not _gpu_busy[0]
                     and time.monotonic() - _gpu_last[0] >= _GPU["idle_seconds"]):
                 await asyncio.get_running_loop().run_in_executor(None, _gpu_release)
@@ -736,6 +755,30 @@ def _em_ready() -> None:
             _t = time.time()
             _em_model = ov_backend.Model(EM_ONNX, ov_backend.device_of(EM_DEVICE), "hidden")
             print(f"[emb-srv] bge-m3 compiled for a request ({time.time() - _t:.1f}s)", flush=True)
+
+
+def _dn_idle_drop() -> None:
+    """The second dense model dropped after DENSE_IDLE_UNLOAD_SECONDS without a request to it (OpenVINO): the model stays
+    known and proven, its compiled form goes; the next request compiles it again from the cache (ov_backend.Model.run).
+    Never while a request is in flight."""
+    with _gpu_lock:
+        if (_dn_model is None or _dn_model.compiled is None or _gpu_busy[0] or _lease["state"] == "released"
+                or time.monotonic() - _dn_used[0] < DN_IDLE_UNLOAD):
+            return
+        _dn_model.unload()
+    _trim()
+    print(f"[emb-srv] {DENSE_NAME} dropped after {DN_IDLE_UNLOAD} s without a request", flush=True)
+
+
+def _rr2_idle_drop() -> None:
+    """The second reranker dropped after RERANK2_IDLE_UNLOAD_SECONDS without a request to it (OpenVINO), as the second
+    dense model is."""
+    with _rr_lock:
+        if _rr2_model is None or _rr2_model.compiled is None or time.monotonic() - _rr2_used[0] < RR2_IDLE_UNLOAD:
+            return
+        _rr2_model.unload()
+    _trim()
+    print(f"[emb-srv] {RR2_NAME} dropped after {RR2_IDLE_UNLOAD} s without a request", flush=True)
 
 
 def _rr_idle_drop() -> None:
@@ -805,6 +848,8 @@ def _rr_score(pairs: List[List[str]], second: bool = False) -> List[float]:
             print(f"[emb-srv] first reranker read from disk for a request ({time.time() - _t:.1f}s)", flush=True)
         if not second:
             _rr_used[0] = time.monotonic()
+        else:
+            _rr2_used[0] = time.monotonic()
         _RR_RAN[0] = True
         if second:
             # a pair as the checkpoint's own template writes it ("query: ..", then "passage: .."), without start or
@@ -921,6 +966,7 @@ def _dense(texts: List[str], query: bool) -> List[List[float]]:
     left, so that token is the last position of every row) - or the mean of the text's tokens (DENSE_POOL=mean); a
     question is given the model's instruction first, a passage DENSE_PASSAGE_PREFIX when one is set. In groups of
     similar length within DENSE_TOKEN_BUDGET padded tokens."""
+    _dn_used[0] = time.monotonic()
     prefix = DENSE_QUERY_PREFIX if query else DENSE_PASSAGE_PREFIX
     if prefix:
         texts = [prefix + x for x in texts]
