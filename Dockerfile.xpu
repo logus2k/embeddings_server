@@ -21,5 +21,9 @@ ENV PATH=/venv/bin:$PATH
 WORKDIR /app
 COPY app.py /app/app.py
 COPY ov_backend.py /app/ov_backend.py
+# the second dense model and the second reranker under OpenVINO: their export and its check (ov_export.py), a
+# machine's timing (ov_bench.py), the second reranker's scores on the first's scale (calibration/)
+COPY ov_export.py ov_bench.py /app/
+COPY calibration /app/calibration
 EXPOSE 8600
 CMD ["uvicorn","app:app","--host","0.0.0.0","--port","8600","--log-level","warning"]

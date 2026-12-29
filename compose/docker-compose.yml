@@ -39,6 +39,9 @@ services:
       # seconds instead of 40 minutes); 1.34 GB of VRAM at a batch of 32, one batch in flight (EMBED_CONCURRENCY) so
       # the card is never overcommitted beside the model, Whisper and the voices (WSL pages silently when it is)
       EMBED_DEVICE: "${EMBED_DEVICE:-cuda}"
+      # on the CPU (EMBED_DEVICE=cpu; cortex setting embed_cpu 1, which Cortex sends every 5 minutes): the padded tokens of
+      # one of bge-m3's forwards there (app.py)
+      EMBED_CPU_TOKEN_BUDGET: "${EMBED_CPU_TOKEN_BUDGET:-2048}"
       EMBED_MODEL_PATH: /models/bge-m3
       EMBED_CONCURRENCY: "${EMBED_CONCURRENCY:-1}"   # /embed requests computed at once (app.py); one on the GPU
       # a second, dense-only embedding model beside bge-m3 (cortex register #898: harrier-oss-v1-0.6b, the dense leg of
@@ -46,6 +49,8 @@ services:
       # DENSE_ENABLED=true - PyTorch engine only, ~1.2 GB of weights in half precision on the card
       DENSE_ENABLED: "${DENSE_ENABLED:-false}"
       DENSE_MODEL_PATH: "${DENSE_MODEL_PATH:-/models/harrier-oss-v1-0.6b}"
+      # where it runs: the rerankers' device unless named (cuda | cpu); EMBED_DEVICE moves bge-m3 alone
+      DENSE_DEVICE: "${DENSE_DEVICE:-}"
       # another second model's own way (app.py): nvidia/Nemotron-3-Embed-1B-BF16 (2026-12-27; 2,048 dimensions, ~2.3 GB
       # on the card) is DENSE_MODEL_PATH=/models/Nemotron-3-Embed-1B-BF16, DENSE_QUERY_PREFIX="query: ",
       # DENSE_PASSAGE_PREFIX="passage: ", DENSE_POOL=mean, DENSE_DTYPE=bfloat16 in this machine's .env; unset = harrier's

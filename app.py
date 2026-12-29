@@ -11,6 +11,9 @@ bulário stack, replacing llama.cpp's embedding+rerank duty:
         bge-m3 dense (CLS-pooled, L2-normalized) + learned sparse (sparse_linear
         head). Only active when EMBED_ENABLED=true (VRAM: ~1.1 GB fp16). The
         thing llama.cpp CANNOT do is the sparse vectors.
+        encoding="base64": the dense vectors as raw numbers instead of JSON lists - {vectors_b64: little-endian
+        float32, all rows in one string, dimensions}. For many texts at once: 256 vectors of 2,048 numbers took
+        ~700 ms to write as JSON (11 MB) and ~200 to read, against ~40 ms of the model (2026-12-27).
 
   GET  /health
 
@@ -24,17 +27,22 @@ Env:
   EMBED_ENABLED            load bge-m3 for /embed (default false)
   EMBED_MODEL_PATH         (default on-disk bge-m3)
   EMBED_MAX_LENGTH         (default 512; model max 8192)
+  EMBED_CPU_TOKEN_BUDGET   padded tokens of one of bge-m3's forward passes while it runs on the CPU (default 2048, never
+                           more than EMBED_TOKEN_BUDGET): padding costs the CPU as much as text. 16 passages of a bank
+                           domain, 7,863 tokens, took 28.8 s at 16,384 and 10.6 s at 2,048 (2026-12-28)
   EMBED_CONCURRENCY        /embed requests computed at once (default 4)
   DENSE_ENABLED            load a second, dense-only embedding model beside bge-m3 (default false): /embed with
                            dense_model=<its name> answers its vectors, and bge-m3's sparse weights when asked for both
   DENSE_MODEL_PATH         (default on-disk harrier-oss-v1-0.6b: a decoder - the LAST token is the text's vector, the
                            padding on the left; a question is given DENSE_QUERY_PREFIX, a passage is given as it is)
   DENSE_MODEL_NAME         the name callers ask for (default: the folder's name)
+  DENSE_DEVICE             where it runs (default: RERANK_DEVICE's). Its own, not EMBED_DEVICE's: bge-m3 can be on the CPU
+                           (EMBED_DEVICE=cpu, or PUT /admin/models {embedder: "cpu"}) while this one stays on the GPU
   DENSE_QUERY_PREFIX       what a question is given first (default: harrier's instruction); DENSE_PASSAGE_PREFIX the
                            same for a passage (default none); DENSE_POOL last (default) or mean (the mean of the
                            text's tokens); DENSE_DTYPE the precision on the GPU when not the embedder's (bfloat16).
                            nvidia/Nemotron-3-Embed-1B-BF16: "query: ", "passage: ", mean, bfloat16 (its card)
-  RERANK2_ENABLED          load a second reranker beside the first (default false; PyTorch only): /v1/rerank with
+  RERANK2_ENABLED          load a second reranker beside the first (default false): /v1/rerank with
                            model=<its name> is scored by it, every other request by the first, as before
   RERANK2_MODEL_PATH       (default on-disk Nemotron-3.5-Rerank-1B-BF16: its own model code, in its folder, is run -
                            trust_remote_code; a pair is written with the checkpoint's chat template)
@@ -53,6 +61,15 @@ Env:
   DENSE_TOKEN_BUDGET       padded tokens of one of its forward passes (default 12000)
   EMBED_BACKEND            torch (default) or openvino (ov_backend.py: the Intel Arc without PyTorch's xpu runtime - its
                            models the fp32 ONNX exports RERANK_ONNX_PATH / EMBED_ONNX_PATH, compiled into OV_CACHE_DIR)
+                           Under openvino the second dense model and the second reranker run from their exports
+                           (ov_export.py: DENSE_OV_PATH / RERANK2_OV_PATH, default the checkpoint's path + "-ov"),
+                           each proven at every load against what PyTorch answered in float32 (the export's
+                           check.json): the device's default precision first, then 32-bit, then the processor -
+                           these models overflow in 16-bit. DENSE_OV_PRECISION / RERANK2_OV_PRECISION (f32, f16)
+                           name one instead; DENSE_OV_TOLERANCE (0.001, 1 - cosine) / RERANK2_OV_TOLERANCE (0.02, raw
+                           score) are the limits. /health says where each runs and what its check found
+  EMBED_IDLE_UNLOAD_SECONDS  openvino only: bge-m3 is compiled when a request asks for it and dropped after this many
+                           seconds without one (0, the default: loaded at the start and kept)
 
 GPU memory given back when idle: PyTorch keeps the memory a batch needed reserved afterwards, at its peak (measured
 2026-10-15: 4,106 MiB held after a day of ingestion, ~1.5 GB of it free blocks). After GPU_RELEASE_IDLE_SECONDS (120)
@@ -71,15 +88,17 @@ measured with 32 requests (wall) / the 64+64 burst (rerank worst): 1 -> 17.9 s /
 latency, and leaves CPU for others. A failing rerank batch fails its own requests; the batcher goes on
 (before, one exception ended it and every later rerank waited forever).
 """
-import os, time, asyncio, bisect, gc, threading, faulthandler, signal
+import os, time, asyncio, base64, bisect, gc, threading, faulthandler, signal
 # every thread's stack to the log on SIGUSR1 (docker kill -s USR1 embeddings-server): the container allows no ptrace,
 # so a hang could not be read (2026-11-05: one thread at 100% CPU, every rerank and embed waiting; Cortex register #332)
 faulthandler.register(signal.SIGUSR1, all_threads=True)
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
-from typing import List, Optional
+from typing import List, Literal, Optional
+import numpy as np
 import torch
 from fastapi import Body, Depends, FastAPI, Header, HTTPException
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from transformers import AutoTokenizer, AutoModel, AutoModelForSequenceClassification
 
@@ -155,12 +174,26 @@ EM_MAXLEN = int(os.getenv("EMBED_MAX_LENGTH", "512"))
 EM_DEVICE = os.getenv("EMBED_DEVICE", "cpu")
 EMBED_CONCURRENCY = max(1, int(os.getenv("EMBED_CONCURRENCY", "4")))
 EM_TOKEN_BUDGET = int(os.getenv("EMBED_TOKEN_BUDGET", str(32 * 512)))   # as RERANK_TOKEN_BUDGET, for /embed
+EM_CPU_TOKEN_BUDGET = min(EM_TOKEN_BUDGET, int(os.getenv("EMBED_CPU_TOKEN_BUDGET", "2048")))
+# OpenVINO only: bge-m3 compiled when a request asks for it and dropped after this many seconds without one (0, the
+# default: loaded at the start and kept). For a machine whose searches no longer ask bge-m3 (Cortex with the second
+# dense model: what still asks is rare) - its memory is then held only around those requests
+EM_IDLE_UNLOAD = max(0, int(os.getenv("EMBED_IDLE_UNLOAD_SECONDS") or 0)) if OV else 0
+_em_lock = threading.Lock()           # bge-m3's load on demand: one at a time
+_em_used = [time.monotonic()]
 # ---- a second dense model (optional): Cortex's dense leg since 2026-12-26 (microsoft/harrier-oss-v1-0.6b, 1,024
 # dimensions as bge-m3's; bge-m3 stays for the sparse leg). PyTorch only: no OpenVINO export of it yet.
 DENSE_PATH = os.getenv("DENSE_MODEL_PATH", "/models/harrier-oss-v1-0.6b")
 DENSE_NAME = os.getenv("DENSE_MODEL_NAME") or os.path.basename(DENSE_PATH.rstrip("/"))
-DENSE_ENABLED = (EMBED_ENABLED and os.getenv("EMBED_BACKEND", "torch").strip().lower() != "openvino"
-                 and os.getenv("DENSE_ENABLED", "false").lower() in ("1", "true", "yes"))
+# under OpenVINO: its export (ov_export.py embed), in DENSE_OV_PATH - default the checkpoint's folder name + "-ov"
+DENSE_OV = os.getenv("DENSE_OV_PATH") or DENSE_PATH.rstrip("/") + "-ov"
+DENSE_OV_PRECISION = os.getenv("DENSE_OV_PRECISION", "").strip().lower()       # "" (found by the check), f32, f16
+DENSE_OV_TOLERANCE = float(os.getenv("DENSE_OV_TOLERANCE") or 0.001)           # 1 - cosine against PyTorch float32
+DENSE_ENABLED = EMBED_ENABLED and os.getenv("DENSE_ENABLED", "false").lower() in ("1", "true", "yes")
+if DENSE_ENABLED and OV and not os.path.exists(os.path.join(DENSE_OV, "model.xml")):
+    print(f"[emb-srv] DENSE_ENABLED, but {DENSE_OV}/model.xml is missing (ov_export.py embed): the second dense model "
+          "is NOT loaded", flush=True)
+    DENSE_ENABLED = False
 # the model card's own instruction for a search question (its web_search_query prompt); a passage gets none
 DENSE_QUERY_PREFIX = os.getenv("DENSE_QUERY_PREFIX") or "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: "
 DENSE_TOKEN_BUDGET = int(os.getenv("DENSE_TOKEN_BUDGET", "12000"))
@@ -169,11 +202,21 @@ DENSE_TOKEN_BUDGET = int(os.getenv("DENSE_TOKEN_BUDGET", "12000"))
 DENSE_PASSAGE_PREFIX = os.getenv("DENSE_PASSAGE_PREFIX", "")
 DENSE_POOL = "mean" if os.getenv("DENSE_POOL", "last").strip().lower() == "mean" else "last"
 DENSE_DTYPE = os.getenv("DENSE_DTYPE", "").strip()
+# where it runs: with the rerankers, not with bge-m3 (2026-12-28: Cortex's search needs this one on the card and bge-m3
+# no longer; until then EMBED_DEVICE and /admin/models' `embedder` moved both)
+DN_DEVICE = os.getenv("DENSE_DEVICE", "").strip() or DEVICE
 # ---- a second reranker (optional): asked for by its name in /v1/rerank's `model`; the first answers everything else
 RR2_PATH = os.getenv("RERANK2_MODEL_PATH", "/models/Nemotron-3.5-Rerank-1B-BF16")
 RR2_NAME = os.getenv("RERANK2_MODEL_NAME") or os.path.basename(RR2_PATH.rstrip("/"))
-RR2_ENABLED = (os.getenv("EMBED_BACKEND", "torch").strip().lower() != "openvino"
-               and os.getenv("RERANK2_ENABLED", "false").lower() in ("1", "true", "yes"))
+RR2_OV = os.getenv("RERANK2_OV_PATH") or RR2_PATH.rstrip("/") + "-ov"             # ov_export.py rerank
+RR2_OV_PRECISION = os.getenv("RERANK2_OV_PRECISION", "").strip().lower()
+RR2_OV_TOLERANCE = float(os.getenv("RERANK2_OV_TOLERANCE") or 0.02)              # raw score against PyTorch float32:
+# bfloat16 on the NVIDIA card moves a score by ~0.005 (RERANK2_DTYPE below); an overflow is far beyond this
+RR2_ENABLED = os.getenv("RERANK2_ENABLED", "false").lower() in ("1", "true", "yes")
+if RR2_ENABLED and OV and not os.path.exists(os.path.join(RR2_OV, "model.xml")):
+    print(f"[emb-srv] RERANK2_ENABLED, but {RR2_OV}/model.xml is missing (ov_export.py rerank): the second reranker "
+          "is NOT loaded", flush=True)
+    RR2_ENABLED = False
 RR2_TOKEN_BUDGET = int(os.getenv("RERANK2_TOKEN_BUDGET") or RR_TOKEN_BUDGET)
 # its precision on the GPU: the checkpoint's own is bfloat16, whose 8 significant bits move a score by ~0.005 against
 # float32 - in a model whose scores of a question's passages lie within ~0.6 of each other, enough to change which 8
@@ -208,6 +251,7 @@ _rr_lock = threading.Lock()           # a rerank and a move of the reranker neve
 _RR_RAN = [False]
 _RR_START = "cpu" if (_START_RELEASED or _RR["state"] == "unloaded") else DEVICE
 _EM_START = "cpu" if _START_RELEASED else EM_DEVICE
+_DN_START = "cpu" if _START_RELEASED else DN_DEVICE
 print(f"[emb-srv] device={DEVICE} rerank={RR_PATH} embed_enabled={EMBED_ENABLED}"
       f"{' (lease: released, models in host memory)' if _START_RELEASED else ''}", flush=True)
 
@@ -254,6 +298,10 @@ def _rr2_build(device: str):
     (trust_remote_code: the checkpoint's classification head); the tokenizer alone, not the card's processor, which
     also wants an image library for the pictures this service never scores."""
     global _rr2_tok
+    if OV:                             # its export and the tokenizer saved beside it; proven on its check.json
+        if _rr2_tok is None:
+            _rr2_tok = AutoTokenizer.from_pretrained(RR2_OV)
+        return ov_backend.checked(RR2_OV, ov_backend.device_of(device), "logits", RR2_OV_PRECISION, RR2_OV_TOLERANCE)
     if _rr2_tok is None:
         _rr2_tok = AutoTokenizer.from_pretrained(RR2_PATH)
     m = AutoModelForSequenceClassification.from_pretrained(RR2_PATH, trust_remote_code=True, dtype=_rr2_dtype(device))
@@ -313,11 +361,13 @@ if EMBED_ENABLED:
     _em_tok = AutoTokenizer.from_pretrained(EM_PATH)
 if EMBED_ENABLED and OV:
     # the same sparse head as PyTorch's (sparse_linear.pt), applied on the CPU to OpenVINO's hidden states
-    _em_model = ov_backend.Model(EM_ONNX, ov_backend.device_of(_EM_START), "hidden")
+    if not EM_IDLE_UNLOAD:
+        _em_model = ov_backend.Model(EM_ONNX, ov_backend.device_of(_EM_START), "hidden")
     sd = torch.load(os.path.join(EM_PATH, "sparse_linear.pt"), map_location="cpu")
     _SP_W, _SP_B = sd["weight"].float().numpy(), sd["bias"].float().numpy()          # [1, H], [1]
     _sparse_linear = True
-    print(f"[emb-srv] bge-m3 (dense+sparse) ready in {time.time()-_t:.1f}s on {_EM_START} (openvino)", flush=True)
+    print(f"[emb-srv] bge-m3 (dense+sparse) " + (f"compiled when asked for, dropped after {EM_IDLE_UNLOAD} s unused"
+          if EM_IDLE_UNLOAD else f"ready in {time.time()-_t:.1f}s on {_EM_START}") + " (openvino)", flush=True)
 elif EMBED_ENABLED:
     _em_model = AutoModel.from_pretrained(EM_PATH, dtype=_EM_DTYPE).to(_EM_START).eval()
     # learned-sparse head: Linear(hidden, 1); weights in sparse_linear.pt
@@ -336,13 +386,18 @@ def _dn_dtype(device: str):
 
 
 _dn_tok = _dn_model = None
-if DENSE_ENABLED:
+if DENSE_ENABLED and OV:
+    _t = time.time()
+    _dn_tok = AutoTokenizer.from_pretrained(DENSE_OV, padding_side="left")
+    _dn_model = ov_backend.checked(DENSE_OV, ov_backend.device_of(_DN_START), "pooled", DENSE_OV_PRECISION, DENSE_OV_TOLERANCE)
+    print(f"[emb-srv] {DENSE_NAME} (dense, mean pooling) ready in {time.time()-_t:.1f}s on {_dn_model.device} (openvino)", flush=True)
+elif DENSE_ENABLED:
     _t = time.time()
     _dn_tok = AutoTokenizer.from_pretrained(DENSE_PATH, padding_side="left")
-    _dn_model = AutoModel.from_pretrained(DENSE_PATH, dtype=_dn_dtype(EM_DEVICE)).to(_EM_START).eval()
+    _dn_model = AutoModel.from_pretrained(DENSE_PATH, dtype=_dn_dtype(DN_DEVICE)).to(_DN_START).eval()
     _trim()
-    print(f"[emb-srv] {DENSE_NAME} (dense, {DENSE_POOL} pooling, {str(_dn_dtype(EM_DEVICE)).split('.')[-1]}) ready in "
-          f"{time.time()-_t:.1f}s on {_EM_START}", flush=True)
+    print(f"[emb-srv] {DENSE_NAME} (dense, {DENSE_POOL} pooling, {str(_dn_dtype(DN_DEVICE)).split('.')[-1]}) ready in "
+          f"{time.time()-_t:.1f}s on {_DN_START}", flush=True)
 
 
 # ==== GPU memory given back when idle =====================================
@@ -350,6 +405,7 @@ _GPU = {"release_when_idle": os.getenv("GPU_RELEASE_IDLE", "true").strip().lower
         "idle_seconds": max(10, int(os.getenv("GPU_RELEASE_IDLE_SECONDS", "120")))}
 _gpu_lock = threading.Lock()          # held while the work in flight is counted, and while memory is given back
 _gpu_busy = [0]
+_cpu_busy = [0]                       # bge-m3's requests in flight while it runs on the CPU (_em_work): not the card's work
 _gpu_last = [time.monotonic()]
 _gpu_released = [True]                # nothing used since the last release: nothing to give back
 _gpu_freed_total = [0.0]
@@ -366,8 +422,12 @@ def _models_to(host: bool) -> None:
         with _rr_lock:
             if _rr_model is not None:
                 _rr_model.unload() if host else _rr_model.load()
+            if _rr2_model is not None:
+                _rr2_model.unload() if host else _rr2_model.load()
         if _em_model is not None and EM_DEVICE != "cpu":
             _em_model.unload() if host else _em_model.load()
+        if _dn_model is not None and _dn_model.device != "CPU":
+            _dn_model.unload() if host else _dn_model.load()
         _trim()
         return
     with _rr_lock:
@@ -379,8 +439,8 @@ def _models_to(host: bool) -> None:
         em_dev = "cpu" if host else EM_DEVICE
         _em_model.to(em_dev)
         _sparse_linear.to(em_dev)
-        if _dn_model is not None:
-            _dn_model.to(em_dev)
+    if _dn_model is not None and DN_DEVICE != "cpu":
+        _dn_model.to("cpu" if host else DN_DEVICE)
     gc.collect()
     for a in _accelerators():
         a.empty_cache()
@@ -407,13 +467,33 @@ def _gpu_work(fn):
     return run
 
 
+def _em_work(fn):
+    """bge-m3's work: the card's (_gpu_work) while it runs there. On the CPU it is counted apart: it neither brings the
+    other models back from a lease, nor keeps the card from being lent or its free memory from being given back - an
+    ingestion's batch takes long there."""
+    on_card = _gpu_work(fn)
+    def run(*args, **kwargs):
+        with _gpu_lock:                                  # the device is read, and the work counted, in one step (_em_set)
+            on_cpu = EM_DEVICE == "cpu"
+            if on_cpu:
+                _cpu_busy[0] += 1
+        if not on_cpu:
+            return on_card(*args, **kwargs)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            with _gpu_lock:
+                _cpu_busy[0] -= 1
+    return run
+
+
 def _accelerators() -> list:
     """The GPU modules the models run on: torch.cuda (NVIDIA) and/or torch.xpu (Intel Arc: Dockerfile.xpu) - the
-    reranker's DEVICE and, when /embed is on, EM_DEVICE. Both have the same memory calls (memory_reserved,
+    reranker's DEVICE and, when /embed is on, EM_DEVICE and DN_DEVICE. Both have the same memory calls (memory_reserved,
     memory_allocated, empty_cache). On the CPU, none."""
     if OV:                                             # its memory is OpenVINO's, never PyTorch's (no torch.xpu call)
         return []
-    used = {DEVICE} | ({EM_DEVICE} if EMBED_ENABLED else set())
+    used = {DEVICE} | ({EM_DEVICE} if EMBED_ENABLED else set()) | ({DN_DEVICE} if DENSE_ENABLED else set())
     return [getattr(torch, d) for d in ("cuda", "xpu") if d in used and hasattr(torch, d) and getattr(torch, d).is_available()]
 
 
@@ -475,9 +555,11 @@ def _lease_release(reason: str, minutes: float, by: str) -> dict:
             if not _gpu_busy[0]:
                 before = _reserved()
                 until = time.time() + minutes * 60
-                restart = _initialized() and not _restarting[0]
+                # bge-m3 answering on the CPU: its request would be lost with the process - the models are moved instead
+                restart = _initialized() and not _restarting[0] and not _cpu_busy[0]
                 if restart:
-                    os.environ.update(EMB_LEASE_UNTIL=str(until), EMB_LEASE_REASON=str(reason)[:100], EMB_LEASE_BY=str(by)[:60])
+                    os.environ.update(EMB_LEASE_UNTIL=str(until), EMB_LEASE_REASON=str(reason)[:100], EMB_LEASE_BY=str(by)[:60],
+                                      EMBED_DEVICE=EM_DEVICE)              # where it was put since the start (_em_set)
                     _restarting[0] = True
                     _lease["state"] = "released"
                     threading.Thread(target=_reexec, daemon=True).start()
@@ -550,27 +632,32 @@ def _rr_set(state: str) -> dict:
 
 def _em_set(where: str) -> dict:
     """bge-m3 on the accelerator ("gpu": cuda or xpu, float16) or the CPU ("cpu", float32), moved at runtime: waits up
-    to 60 s for the work in flight, and no request starts meanwhile (_gpu_lock)."""
+    to 60 s for the work in flight, and no request starts meanwhile (_gpu_lock). bge-m3 alone: the second dense model
+    stays on its own device (DN_DEVICE)."""
     global EM_DEVICE, _EM_DTYPE
     target = _gpu() if where == "gpu" else "cpu"
+    if _em_model is None and EM_IDLE_UNLOAD and EMBED_ENABLED:     # not compiled now: the next request compiles it there
+        with _gpu_lock:
+            EM_DEVICE = target
+        return _models_state()
     if _em_model is None or target == EM_DEVICE:
         return _models_state()
     deadline = time.monotonic() + 60
     while True:
         with _gpu_lock:
-            if not _gpu_busy[0] and OV:
+            free = not _gpu_busy[0] and not _cpu_busy[0]
+            if free and OV:
                 _t = time.time()
                 _em_model.move(ov_backend.device_of(target))
                 was, EM_DEVICE = EM_DEVICE, target
                 print(f"[emb-srv] embedder moved {was} -> {target} in {time.time() - _t:.1f}s (openvino)", flush=True)
                 return _models_state()
-            if not _gpu_busy[0]:
+            if free:
                 _t = time.time()
                 dtype = _dtype(target)
-                _em_model.to(target, dtype=dtype)
-                _sparse_linear.to(target, dtype=dtype)
-                if _dn_model is not None:
-                    _dn_model.to(target, dtype=_dn_dtype(target))
+                at = "cpu" if _lease["state"] == "released" else target      # lent out: the lease's end takes it there
+                _em_model.to(at, dtype=dtype)
+                _sparse_linear.to(at, dtype=dtype)
                 was, EM_DEVICE, _EM_DTYPE = EM_DEVICE, target, dtype
                 gc.collect()
                 for a in [getattr(torch, d) for d in ("cuda", "xpu") if hasattr(torch, d) and getattr(torch, d).is_available()]:
@@ -584,9 +671,20 @@ def _em_set(where: str) -> dict:
 
 def _models_state() -> dict:
     return {"reranker": {"state": _RR["state"], "device": DEVICE}, "embedder": {"device": EM_DEVICE, "enabled": EMBED_ENABLED},
-            "dense_model": DENSE_NAME if DENSE_ENABLED else None, "reranker2": RR2_NAME if RR2_ENABLED else None,
+            "dense_model": DENSE_NAME if DENSE_ENABLED else None, "dense_device": DN_DEVICE if DENSE_ENABLED else None,
+            "reranker2": RR2_NAME if RR2_ENABLED else None,
             "accelerator": _gpu(), "backend": "openvino" if OV else "torch", "backends": _BACKENDS,
             "restarting": _restarting[0], "gpu_mib": round(_reserved() / 2**20)}
+
+
+def _ov_state() -> dict:
+    """Under OpenVINO: where each Nemotron model really runs and what its check found (ov_backend.checked)."""
+    if not OV:
+        return {}
+    def of(m):
+        return None if m is None else {"device": m.device, "precision": m.precision or "default", "check": m.checked}
+    return {"openvino": {"dense": of(_dn_model), "rerank2": of(_rr2_model),
+                         "embed_loaded": _em_model is not None, "embed_idle_unload_seconds": EM_IDLE_UNLOAD}}
 
 
 def _lease_state() -> dict:
@@ -604,11 +702,40 @@ async def _gpu_watch():
                 await asyncio.get_running_loop().run_in_executor(None, _lease_load, "the lease lapsed")
             if RR_IDLE_UNLOAD and _rr_model is not None and time.monotonic() - _rr_used[0] >= RR_IDLE_UNLOAD:
                 await asyncio.get_running_loop().run_in_executor(None, _rr_idle_drop)
+            if EM_IDLE_UNLOAD and _em_model is not None and time.monotonic() - _em_used[0] >= EM_IDLE_UNLOAD:
+                await asyncio.get_running_loop().run_in_executor(None, _em_idle_drop)
             if (_GPU["release_when_idle"] and not _gpu_released[0] and not _gpu_busy[0]
                     and time.monotonic() - _gpu_last[0] >= _GPU["idle_seconds"]):
                 await asyncio.get_running_loop().run_in_executor(None, _gpu_release)
         except Exception as e:  # noqa: BLE001 - the watcher never dies
             print(f"[emb-srv] gpu memory: release failed: {type(e).__name__}: {e}", flush=True)
+
+
+def _em_idle_drop() -> None:
+    """bge-m3 dropped after EMBED_IDLE_UNLOAD_SECONDS without a request to it (OpenVINO); the next one compiles it
+    again from the cache. Never while a request is in flight."""
+    global _em_model
+    with _gpu_lock:
+        if _em_model is None or _gpu_busy[0] or _cpu_busy[0] or time.monotonic() - _em_used[0] < EM_IDLE_UNLOAD:
+            return
+        _em_model.unload()
+        _em_model = None
+    _trim()
+    print(f"[emb-srv] bge-m3 dropped after {EM_IDLE_UNLOAD} s without a request", flush=True)
+
+
+def _em_ready() -> None:
+    """bge-m3 compiled when it is not (EMBED_IDLE_UNLOAD_SECONDS); called inside a counted request, so it is not
+    dropped under it."""
+    global _em_model
+    _em_used[0] = time.monotonic()
+    if _em_model is not None:
+        return
+    with _em_lock:
+        if _em_model is None:
+            _t = time.time()
+            _em_model = ov_backend.Model(EM_ONNX, ov_backend.device_of(EM_DEVICE), "hidden")
+            print(f"[emb-srv] bge-m3 compiled for a request ({time.time() - _t:.1f}s)", flush=True)
 
 
 def _rr_idle_drop() -> None:
@@ -689,6 +816,11 @@ def _rr_score(pairs: List[List[str]], second: bool = False) -> List[float]:
             ids = _rr2_tok(texts, add_special_tokens=False, truncation=True, max_length=RR_MAXLEN)["input_ids"]
             scores2: List[float] = [0.0] * len(pairs)
             for g in _groups([len(x) for x in ids], RR2_TOKEN_BUDGET):
+                if OV:
+                    inp = _rr2_tok.pad({"input_ids": [ids[i] for i in g]}, return_tensors="np")
+                    for i, sc in zip(g, _rr2_model.run(inp["input_ids"], inp["attention_mask"]).reshape(-1).astype(float).tolist()):
+                        scores2[i] = sc
+                    continue
                 inp = _rr2_tok.pad({"input_ids": [ids[i] for i in g]}, return_tensors="pt").to(DEVICE)
                 for i, s in zip(g, _rr2_model(**inp).logits.view(-1).float().cpu().tolist()):
                     scores2[i] = s
@@ -757,14 +889,17 @@ async def _batcher():
 
 
 # ==== embeddings ===========================================================
-@_gpu_work
+@_em_work
 @torch.inference_mode()
 def _embed(texts: List[str], dense: bool, sparse: bool):
-    """Dense vectors and/or sparse weights, in the texts' order: run in groups within EM_TOKEN_BUDGET (_groups)."""
+    """Dense vectors and/or sparse weights, in the texts' order: run in groups within EM_TOKEN_BUDGET, on the CPU
+    EM_CPU_TOKEN_BUDGET (_groups)."""
+    if EM_IDLE_UNLOAD:
+        _em_ready()
     enc = _em_tok(texts, truncation=True, max_length=EM_MAXLEN)
     vectors = [None] * len(texts) if dense else None
     sparse_out = [None] * len(texts) if sparse else None
-    for g in _groups([len(x) for x in enc["input_ids"]], EM_TOKEN_BUDGET):
+    for g in _groups([len(x) for x in enc["input_ids"]], EM_CPU_TOKEN_BUDGET if EM_DEVICE == "cpu" and not OV else EM_TOKEN_BUDGET):
         if OV:
             inp = _em_tok.pad({k: [enc[k][i] for i in g] for k in enc.keys()}, return_tensors="np")
             v, sp = _embed_batch_ov(inp["input_ids"], inp["attention_mask"], dense, sparse)
@@ -792,7 +927,13 @@ def _dense(texts: List[str], query: bool) -> List[List[float]]:
     ids = _dn_tok(texts, truncation=True, max_length=EM_MAXLEN)["input_ids"]
     vectors = [None] * len(texts)
     for g in _groups([len(x) for x in ids], DENSE_TOKEN_BUDGET):
-        inp = _dn_tok.pad({"input_ids": [ids[i] for i in g]}, return_tensors="pt").to(EM_DEVICE)
+        if OV:                                           # the export answers the mean of each text's tokens (ov_export.py)
+            inp = _dn_tok.pad({"input_ids": [ids[i] for i in g]}, return_tensors="np")
+            pooled = _dn_model.run(inp["input_ids"], inp["attention_mask"]).astype(np.float32)
+            for i, v in zip(g, (pooled / np.maximum(np.linalg.norm(pooled, axis=1, keepdims=True), 1e-12)).tolist()):
+                vectors[i] = v
+            continue
+        inp = _dn_tok.pad({"input_ids": [ids[i] for i in g]}, return_tensors="pt").to(DN_DEVICE)
         hidden = _dn_model(**inp).last_hidden_state
         if DENSE_POOL == "mean":                         # the mean of the text's own tokens, the padding left out
             mask = inp["attention_mask"][..., None].bool()
@@ -892,6 +1033,7 @@ class EmbedRequest(BaseModel):
     sparse: bool = False
     dense_model: Optional[str] = None    # the second dense model's name (DENSE_MODEL_NAME); none or "bge-m3": bge-m3's
     query: bool = False                  # the texts are search questions: the second model gives them its instruction
+    encoding: Literal["float", "base64"] = "float"    # how the dense vectors are answered: JSON lists, or raw float32
 
 
 @app.post("/v1/rerank")
@@ -901,7 +1043,7 @@ async def rerank(req: RerankRequest):
                 "usage": {"prompt_tokens": 0, "total_tokens": 0}, "results": []}
     second = req.model == RR2_NAME
     if second and not RR2_ENABLED:
-        raise HTTPException(503, f"{RR2_NAME} is not loaded (set RERANK2_ENABLED=true; PyTorch engine only)")
+        raise HTTPException(503, f"{RR2_NAME} is not loaded (set RERANK2_ENABLED=true; under OpenVINO its export too: ov_export.py)")
     job = _Job(req.query, req.documents, asyncio.get_running_loop(), second)
     await _queue.put(job)
     scores = await job.future
@@ -931,18 +1073,21 @@ async def embed(req: EmbedRequest):
         if req.dense_model != DENSE_NAME:
             raise HTTPException(400, f"dense_model: bge-m3{' or ' + DENSE_NAME if DENSE_ENABLED else ''}")
         if not DENSE_ENABLED:
-            raise HTTPException(503, f"{DENSE_NAME} is not loaded (set DENSE_ENABLED=true; PyTorch engine only)")
+            raise HTTPException(503, f"{DENSE_NAME} is not loaded (set DENSE_ENABLED=true; under OpenVINO its export too: ov_export.py)")
     second = bool(req.dense_model) and req.dense_model != "bge-m3"
     vectors, sparse = await asyncio.get_running_loop().run_in_executor(_DN_POOL if second else _EM_POOL, _embed_with, req.texts,
                                                                        req.dense, req.sparse, req.dense_model, req.query)
     # which model the dense vectors are of: a caller that asked for the second model checks it (a server from before
     # it ignores the field and answers with bge-m3's - Cortex kbase/legs.py)
     resp = {"dense_model": DENSE_NAME if second else "bge-m3"}
-    if req.dense:
+    if req.dense and req.encoding == "base64":
+        m = np.asarray(vectors, dtype="<f4")
+        resp["vectors_b64"], resp["dimensions"] = base64.b64encode(m.tobytes()).decode("ascii"), int(m.shape[1])
+    elif req.dense:
         resp["vectors"] = vectors
     if req.sparse:
         resp["sparse"] = sparse
-    return resp
+    return JSONResponse(resp)            # plain lists and numbers already: FastAPI's own walk over each number left out
 
 
 ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "").strip()
@@ -993,7 +1138,7 @@ async def admin_load():
 
 class Models(BaseModel):
     reranker: Optional[str] = None       # "loaded" | "unloaded"
-    embedder: Optional[str] = None       # "gpu" | "cpu"
+    embedder: Optional[str] = None       # "gpu" | "cpu": bge-m3 alone (the second dense model: DENSE_DEVICE)
     backend: Optional[str] = None        # "openvino" | "torch": another one starts the process again with it
 
 
@@ -1033,4 +1178,5 @@ def health():
             "embed_model": EM_PATH if EMBED_ENABLED else None, "dense_model": DENSE_NAME if DENSE_ENABLED else None,
             "rerank2_model": RR2_NAME if RR2_ENABLED else None, "rerank2_calibrated": _RR2_CAL is not None,
             "rerank_on_card": _rr_model is not None, "rerank_idle_unload_seconds": RR_IDLE_UNLOAD,
-            "embed_device": EM_DEVICE if EMBED_ENABLED else None}
+            "embed_device": EM_DEVICE if EMBED_ENABLED else None, "dense_device": DN_DEVICE if DENSE_ENABLED else None,
+            **_ov_state()}
