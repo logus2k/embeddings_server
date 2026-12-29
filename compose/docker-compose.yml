@@ -58,6 +58,10 @@ services:
       DENSE_PASSAGE_PREFIX: "${DENSE_PASSAGE_PREFIX:-}"
       DENSE_POOL: "${DENSE_POOL:-last}"
       DENSE_DTYPE: "${DENSE_DTYPE:-}"
+      # padded tokens of one of its forward passes (app.py _groups; 12000 = app.py's default). An Intel Arc refuses one
+      # allocation above 1 GB: 12,000 tokens of long passages asked for 1.19 GB in 16-bit (Cortex register #936,
+      # 2026-12-29) - set it lower in that machine's .env
+      DENSE_TOKEN_BUDGET: "${DENSE_TOKEN_BUDGET:-12000}"
       # a second reranker beside bge-reranker-v2-m3, asked for by its name in /v1/rerank's `model` (Cortex's search:
       # CORTEX_KB_RERANK_MODEL); every other request is bge's, as before. nvidia/Nemotron-3.5-Rerank-1B-BF16: ~3 GB on
       # the card, its scores answered on bge's logit scale (calibration/). Off unless .env sets RERANK2_ENABLED=true
