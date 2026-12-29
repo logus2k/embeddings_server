@@ -724,6 +724,8 @@ async def _gpu_watch():
                 await asyncio.get_running_loop().run_in_executor(None, _em_idle_drop)
             if DN_IDLE_UNLOAD and _dn_model is not None and time.monotonic() - _dn_used[0] >= DN_IDLE_UNLOAD:
                 await asyncio.get_running_loop().run_in_executor(None, _dn_idle_drop)
+            if _dn_cpu_model is not None and time.monotonic() - _dn_cpu_used[0] >= DN_CPU_IDLE:
+                await asyncio.get_running_loop().run_in_executor(None, _dn_cpu_drop)
             if RR2_IDLE_UNLOAD and _rr2_model is not None and time.monotonic() - _rr2_used[0] >= RR2_IDLE_UNLOAD:
                 await asyncio.get_running_loop().run_in_executor(None, _rr2_idle_drop)
             if (_GPU["release_when_idle"] and not _gpu_released[0] and not _gpu_busy[0]
@@ -966,6 +968,63 @@ def _embed(texts: List[str], dense: bool, sparse: bool):
     return vectors, sparse_out
 
 
+def _dn_run_ov(ids: list, g: List[int]):
+    """(indices, pooled rows) for the group `g`, in one run when the device takes it. An Intel Arc refuses a single
+    allocation above ~1 GB, whatever memory is free, and the size asked grows with the texts' length (register #936):
+    a group the device refuses is run again in halves, and a text it refuses alone is run by the same export compiled
+    for the processor (_dn_cpu_model) - the same model in 32-bit, so its vector is the one a larger card would give.
+    On the processor already, the refusal is the caller's."""
+    inp = _dn_tok.pad({"input_ids": [ids[i] for i in g]}, return_tensors="np")
+    try:
+        yield g, _dn_model.run(inp["input_ids"], inp["attention_mask"])
+        return
+    except RuntimeError as e:                            # that refusal alone: any other error is the caller's
+        if _dn_model.device == "CPU" or OV_TOO_LARGE not in str(e):
+            raise
+        why = " ".join(str(e).split())
+        print(f"[emb-srv] {DENSE_NAME}: {_dn_model.device} refused {len(g)} text(s), longest {inp['input_ids'].shape[1]} "
+              f"tokens ({why[:300]}): {'in halves' if len(g) > 1 else 'on the processor'}", flush=True)
+    if len(g) > 1:
+        half = len(g) // 2
+        yield from _dn_run_ov(ids, g[:half])
+        yield from _dn_run_ov(ids, g[half:])
+        return
+    yield g, _dn_cpu_run(inp["input_ids"], inp["attention_mask"])
+
+
+OV_TOO_LARGE = "Exceeded max size of memory object allocation"     # the Intel GPU plugin's words (ocl_engine.cpp)
+_dn_cpu_model = None                                     # the dense export on the processor, for what the card refuses
+_dn_cpu_lock = threading.Lock()
+_dn_cpu_used = [time.monotonic()]
+DN_CPU_IDLE = DN_IDLE_UNLOAD or 300                      # seconds without such a text before it is dropped
+
+
+def _dn_cpu_run(ids, mask):
+    global _dn_cpu_model
+    with _dn_cpu_lock:
+        if _dn_cpu_model is None:
+            _t = time.time()
+            _dn_cpu_model = ov_backend.checked(DENSE_OV, "CPU", "pooled", "", DENSE_OV_TOLERANCE)
+            print(f"[emb-srv] {DENSE_NAME} on the processor too, for texts the card refuses ({time.time() - _t:.1f}s)", flush=True)
+        _t = time.time()
+        out = _dn_cpu_model.run(ids, mask)
+        _dn_cpu_used[0] = time.monotonic()
+        print(f"[emb-srv] {DENSE_NAME}: 1 text of {ids.shape[1]} tokens on the processor in {time.time() - _t:.1f}s", flush=True)
+        return out
+
+
+def _dn_cpu_drop() -> None:
+    """The processor's copy dropped after DN_CPU_IDLE seconds without a text for it."""
+    global _dn_cpu_model
+    with _dn_cpu_lock:
+        if _dn_cpu_model is None or time.monotonic() - _dn_cpu_used[0] < DN_CPU_IDLE:
+            return
+        _dn_cpu_model.unload()
+        _dn_cpu_model = None
+    _trim()
+    print(f"[emb-srv] {DENSE_NAME}: the processor's copy dropped after {DN_CPU_IDLE} s without a text for it", flush=True)
+
+
 @_gpu_work
 @torch.inference_mode()
 def _dense(texts: List[str], query: bool) -> List[List[float]]:
@@ -981,10 +1040,10 @@ def _dense(texts: List[str], query: bool) -> List[List[float]]:
     vectors = [None] * len(texts)
     for g in _groups([len(x) for x in ids], DENSE_TOKEN_BUDGET):
         if OV:                                           # the export answers the mean of each text's tokens (ov_export.py)
-            inp = _dn_tok.pad({"input_ids": [ids[i] for i in g]}, return_tensors="np")
-            pooled = _dn_model.run(inp["input_ids"], inp["attention_mask"]).astype(np.float32)
-            for i, v in zip(g, (pooled / np.maximum(np.linalg.norm(pooled, axis=1, keepdims=True), 1e-12)).tolist()):
-                vectors[i] = v
+            for part, pooled in _dn_run_ov(ids, g):
+                pooled = pooled.astype(np.float32)
+                for i, v in zip(part, (pooled / np.maximum(np.linalg.norm(pooled, axis=1, keepdims=True), 1e-12)).tolist()):
+                    vectors[i] = v
             continue
         inp = _dn_tok.pad({"input_ids": [ids[i] for i in g]}, return_tensors="pt").to(DN_DEVICE)
         hidden = _dn_model(**inp).last_hidden_state
