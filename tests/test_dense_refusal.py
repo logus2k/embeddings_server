@@ -88,6 +88,26 @@ def test_without_the_fallback_a_long_text_is_an_error_that_says_its_length():
         raise AssertionError("no error")
 
 
+def test_a_text_the_square_law_refuses_never_reaches_the_card():
+    card, cpu = fresh(most=10 ** 9)                      # this card would take it: the law alone keeps it away
+    app.DENSE_SQUARE_BUDGET = 1000                       # 40 x 40 is above it, 3 x 4 x 4 is not
+    try:
+        assert answers(IDS, [3]) == {3: 160.0}
+        assert card.runs == [] and cpu.runs == [(1, 40)]
+        assert answers(IDS, [0, 1, 2]) == {0: 2.0, 1: 6.0, 2: 12.0} and len(card.runs) == 1
+        card, cpu = fresh(most=10 ** 9, fallback=False)
+        try:
+            answers(IDS, [3])
+        except RuntimeError as e:
+            assert "40 tokens" in str(e) and "DENSE_SQUARE_BUDGET" in str(e) and card.runs == [] and cpu.runs == []
+        else:
+            raise AssertionError("no error")
+        app._dn_tok, app._dn_model = Tok(), Card("CPU", 10 ** 9)   # the dense model on the processor: the law is the card's
+        assert answers(IDS, [3]) == {3: 160.0} and len(app._dn_model.runs) == 1
+    finally:
+        app.DENSE_SQUARE_BUDGET = 0
+
+
 def test_groups_within_the_square():
     lengths = [10, 10, 10, 10, 100, 100, 300]
     assert app._groups(lengths, 10 ** 6) == [[0, 1, 2, 3, 4, 5, 6]]
@@ -108,6 +128,48 @@ def test_another_error_is_not_retried():
         assert len(card.runs) == 1 and cpu.runs == []
     else:
         raise AssertionError("no error")
+
+
+
+
+def test_work_whose_caller_left_stops_before_its_next_run():
+    """Register #936: a call abandoned by its caller went on for 18 long texts and held the next run's calls."""
+    import threading
+    card, cpu = fresh(most=20)
+    gone = threading.Event()
+    real = app._dn_cpu_run
+
+    def cpu_run(ids, mask):                               # the caller leaves while the first long text is on the processor
+        gone.set()
+        return cpu.run(ids, mask)
+    app._dn_cpu_run = cpu_run
+
+    class Words:
+        def __call__(self, texts, truncation=True, max_length=None):
+            return {"input_ids": [[4] * 40, [5] * 40, [6] * 40]}
+        pad = Tok.pad
+    budgets = app.DENSE_TOKEN_BUDGET, app.DENSE_SQUARE_BUDGET, app.OV
+    app._dn_tok, app.OV, app.DENSE_QUERY_PREFIX, app.DENSE_PASSAGE_PREFIX = Words(), True, "", ""
+    app.DENSE_TOKEN_BUDGET, app.DENSE_SQUARE_BUDGET = 40, 0          # one long text a group
+    try:
+        try:
+            app._dense(["a", "b", "c"], False, gone)
+            raise AssertionError("the work went on")
+        except app.Abandoned:
+            pass
+        assert cpu.runs == [(1, 40)]                      # the text in hand finished; the other two never started
+        gone = threading.Event()
+        gone.set()
+        try:
+            app._embed_with(["a"], True, False, app.DENSE_NAME, False, gone)
+            raise AssertionError("work started for a caller who had left")
+        except app.Abandoned:
+            pass
+        cpu.runs.clear()
+        assert len(app._dense(["a", "b", "c"], False)) == 3 and len(cpu.runs) == 3      # no flag: all of it, as before
+    finally:
+        app._dn_cpu_run = real
+        app.DENSE_TOKEN_BUDGET, app.DENSE_SQUARE_BUDGET, app.OV = budgets
 
 
 if __name__ == "__main__":

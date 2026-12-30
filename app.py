@@ -102,7 +102,7 @@ from contextlib import asynccontextmanager
 from typing import List, Literal, Optional
 import numpy as np
 import torch
-from fastapi import Body, Depends, FastAPI, Header, HTTPException
+from fastapi import Body, Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from transformers import AutoTokenizer, AutoModel, AutoModelForSequenceClassification
@@ -985,9 +985,17 @@ def _dn_run_ov(ids: list, g: List[int]):
     for the processor (_dn_cpu_model) - the same model in 32-bit, so its vector is the one a larger card would give.
     On the processor already, the refusal is the caller's."""
     inp = _dn_tok.pad({"input_ids": [ids[i] for i in g]}, return_tensors="np")
+    width = inp["input_ids"].shape[1]
+    # A text the square law says the card refuses (DENSE_SQUARE_BUDGET) is never sent to it: three refused runs with no
+    # good one between them left the Arc's compiled model answering every later run with a shape error, until the
+    # server was started again (the Intel laptop, 2026-12-30; register #936). The try below stays for a refusal the
+    # law did not foresee.
+    foreseen = _dn_model.device != "CPU" and len(g) == 1 and DENSE_SQUARE_BUDGET and width * width > DENSE_SQUARE_BUDGET
     try:
-        yield g, _dn_model.run(inp["input_ids"], inp["attention_mask"])
-        return
+        if not foreseen:
+            yield g, _dn_model.run(inp["input_ids"], inp["attention_mask"])
+            return
+        why = f"{width} x {width} tokens is above DENSE_SQUARE_BUDGET {DENSE_SQUARE_BUDGET}: not sent to it"
     except RuntimeError as e:                            # that refusal alone: any other error is the caller's
         if _dn_model.device == "CPU" or OV_TOO_LARGE not in str(e):
             raise
@@ -1041,11 +1049,13 @@ def _dn_cpu_drop() -> None:
 
 @_gpu_work
 @torch.inference_mode()
-def _dense(texts: List[str], query: bool) -> List[List[float]]:
+def _dense(texts: List[str], query: bool, gone: Optional[threading.Event] = None) -> List[List[float]]:
     """The second model's vectors, in the texts' order: the last token's state, L2-normalised (the padding is on the
     left, so that token is the last position of every row) - or the mean of the text's tokens (DENSE_POOL=mean); a
     question is given the model's instruction first, a passage DENSE_PASSAGE_PREFIX when one is set. In groups of
-    similar length within DENSE_TOKEN_BUDGET padded tokens."""
+    similar length within DENSE_TOKEN_BUDGET padded tokens. gone: set when the caller has left (/embed): the work stops
+    before its next run (Abandoned)."""
+    _left(gone)
     _dn_used[0] = time.monotonic()
     prefix = DENSE_QUERY_PREFIX if query else DENSE_PASSAGE_PREFIX
     if prefix:
@@ -1053,11 +1063,13 @@ def _dense(texts: List[str], query: bool) -> List[List[float]]:
     ids = _dn_tok(texts, truncation=True, max_length=EM_MAXLEN)["input_ids"]
     vectors = [None] * len(texts)
     for g in _groups([len(x) for x in ids], DENSE_TOKEN_BUDGET, DENSE_SQUARE_BUDGET if OV else 0):
+        _left(gone)
         if OV:                                           # the export answers the mean of each text's tokens (ov_export.py)
             for part, pooled in _dn_run_ov(ids, g):
                 pooled = pooled.astype(np.float32)
                 for i, v in zip(part, (pooled / np.maximum(np.linalg.norm(pooled, axis=1, keepdims=True), 1e-12)).tolist()):
                     vectors[i] = v
+                _left(gone)                              # between a refused group's parts: each can be a minute on the processor
             continue
         inp = _dn_tok.pad({"input_ids": [ids[i] for i in g]}, return_tensors="pt").to(DN_DEVICE)
         hidden = _dn_model(**inp).last_hidden_state
@@ -1071,12 +1083,26 @@ def _dense(texts: List[str], query: bool) -> List[List[float]]:
     return vectors
 
 
-def _embed_with(texts: List[str], dense: bool, sparse: bool, dense_model: Optional[str], query: bool):
+class Abandoned(Exception):
+    """The caller of this work has left: nothing is waiting for its answer."""
+
+
+def _left(gone: Optional[threading.Event]) -> None:
+    if gone is not None and gone.is_set():
+        raise Abandoned()
+
+
+def _embed_with(texts: List[str], dense: bool, sparse: bool, dense_model: Optional[str], query: bool,
+                gone: Optional[threading.Event] = None):
     """/embed's work: bge-m3's dense and sparse, or - `dense_model` naming the second model - its dense vectors with
-    bge-m3's sparse weights."""
+    bge-m3's sparse weights. gone: set when the caller has left - work still waiting its turn then never starts, and
+    the second model's stops before its next run. A caller that timed out left its 64 texts running, 18 of them over a
+    minute each on the processor, and the calls of its rerun waited their whole 600 s behind them (the Intel laptop,
+    2026-12-30; Cortex register #936)."""
+    _left(gone)
     if not dense_model or dense_model == "bge-m3":
         return _embed(texts, dense, sparse)
-    vectors = _dense(texts, query) if dense else None
+    vectors = _dense(texts, query, gone) if dense else None
     return vectors, (_embed(texts, False, True)[1] if sparse else None)
 
 
@@ -1189,8 +1215,18 @@ async def rerank(req: RerankRequest):
             "results": [{"index": i, "relevance_score": s} for i, s in ranked]}
 
 
+async def _watch(request: Request, work: asyncio.Future, gone: threading.Event) -> None:
+    """Sets `gone` when the caller disconnects while its work waits or runs; ends with the work."""
+    while not work.done():
+        if await request.is_disconnected():
+            gone.set()
+            print("[emb-srv] /embed: the caller left; its work stops before its next run", flush=True)
+            return
+        await asyncio.sleep(1.0)
+
+
 @app.post("/embed")
-async def embed(req: EmbedRequest):
+async def embed(req: EmbedRequest, request: Request):
     if not EMBED_ENABLED:
         raise HTTPException(503, "embeddings disabled (set EMBED_ENABLED=true)")
     if not req.texts:
@@ -1201,8 +1237,19 @@ async def embed(req: EmbedRequest):
         if not DENSE_ENABLED:
             raise HTTPException(503, f"{DENSE_NAME} is not loaded (set DENSE_ENABLED=true; under OpenVINO its export too: ov_export.py)")
     second = bool(req.dense_model) and req.dense_model != "bge-m3"
-    vectors, sparse = await asyncio.get_running_loop().run_in_executor(_DN_POOL if second else _EM_POOL, _embed_with, req.texts,
-                                                                       req.dense, req.sparse, req.dense_model, req.query)
+    gone = threading.Event()
+    work = asyncio.get_running_loop().run_in_executor(_DN_POOL if second else _EM_POOL, _embed_with, req.texts,
+                                                      req.dense, req.sparse, req.dense_model, req.query, gone)
+    watch = asyncio.create_task(_watch(request, work, gone))
+    try:
+        vectors, sparse = await work
+    except Abandoned:
+        raise HTTPException(499, "the caller left before the answer")
+    except asyncio.CancelledError:                       # a server that cancels the handler of a caller who left
+        gone.set()
+        raise
+    finally:
+        watch.cancel()
     # which model the dense vectors are of: a caller that asked for the second model checks it (a server from before
     # it ignores the field and answers with bge-m3's - Cortex kbase/legs.py)
     resp = {"dense_model": DENSE_NAME if second else "bge-m3"}
