@@ -35,6 +35,9 @@ services:
       RERANK_TOKEN_BUDGET: "${RERANK_TOKEN_BUDGET:-2048}"
       RERANK_BATCH_WINDOW_MS: "5"
       EMBED_ENABLED: "true"           # sparse for hybrid retrieval
+      # false: bge-m3 and bge-reranker-v2-m3 are not loaded, a request for them gets a 503 and its caller is logged
+      # (app.py); the Nemotron models stay
+      BGE_ENABLED: "${BGE_ENABLED:-true}"
       # cuda since 2026-10-14: ingestion embeds 200-500 passages/s against 1.8 on the CPU (a 4,400-passage domain in
       # seconds instead of 40 minutes); 1.34 GB of VRAM at a batch of 32, one batch in flight (EMBED_CONCURRENCY) so
       # the card is never overcommitted beside the model, Whisper and the voices (WSL pages silently when it is)
@@ -68,6 +71,9 @@ services:
       RERANK2_ENABLED: "${RERANK2_ENABLED:-false}"
       RERANK2_MODEL_PATH: "${RERANK2_MODEL_PATH:-/models/Nemotron-3.5-Rerank-1B-BF16}"
       RERANK2_TOKEN_BUDGET: "${RERANK2_TOKEN_BUDGET:-}"
+      # its scores computed by the rerank-vllm service below instead of here: http://rerank-vllm:8600, with
+      # COMPOSE_PROFILES=vllm in .env (both removed: PyTorch here again)
+      RERANK2_URL: "${RERANK2_URL:-}"
       RERANK2_DTYPE: "${RERANK2_DTYPE:-}"            # bfloat16 (the checkpoint's) or float32; float16 overflows (app.py)
       # with the second reranker: bge's is read from disk only when a request asks for it, and dropped after this many
       # seconds without one (0: always loaded) - its ~1.1 GB of the card held only while one of its callers is active
@@ -86,6 +92,39 @@ services:
       - "8601:8600"                   # host debug; app uses embeddings-server:8600 on the network
     networks:
       - cortex-kb
+    depends_on:
+      rerank-vllm:
+        condition: service_healthy
+        required: false               # only where the vllm profile is on
+    restart: unless-stopped
+
+  # the second reranker on vLLM (vllm_rerank/server.py; cortex register #963): only embeddings-server asks it, no host port
+  rerank-vllm:
+    profiles: ["vllm"]
+    build:
+      context: ../vllm_rerank
+    image: rerank-vllm:1.0
+    container_name: rerank-vllm
+    runtime: nvidia
+    shm_size: "1gb"
+    environment:
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: all
+      NVIDIA_DISABLE_REQUIRE: "1"
+      MODEL_PATH: /models/Nemotron-3.5-Rerank-1B-BF16
+      VLLM_ARGS: "${RERANK_VLLM_ARGS:-}"          # JSON over server.py's settings: a change without a build
+      ADMIN_TOKEN: "${EMBEDDINGS_ADMIN_TOKEN:-}"
+    volumes:
+      - ../data/models/Nemotron-3.5-Rerank-1B-BF16:/models/Nemotron-3.5-Rerank-1B-BF16:ro
+    networks:
+      - cortex-kb
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8600/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 180s
+      start_interval: 2s
     restart: unless-stopped
 
 networks:

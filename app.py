@@ -47,6 +47,8 @@ Env:
   RERANK2_MODEL_PATH       (default on-disk Nemotron-3.5-Rerank-1B-BF16: its own model code, in its folder, is run -
                            trust_remote_code; a pair is written with the checkpoint's chat template)
   RERANK2_MODEL_NAME       the name callers ask for (default: the folder's name)
+  RERANK2_URL              the service that computes its scores (vllm_rerank/: vLLM), e.g. http://rerank-vllm:8600;
+                           empty (default): this process, on PyTorch
   RERANK2_CALIBRATION      a JSON file {x: [...], y: [...]}: the second reranker's raw score x is answered as y
                            (straight lines between the points) - bge-reranker-v2-m3's logit scale, which every
                            caller's thresholds are set on; the raw score is answered beside it (raw_score). Default
@@ -93,7 +95,8 @@ measured with 32 requests (wall) / the 64+64 burst (rerank worst): 1 -> 17.9 s /
 latency, and leaves CPU for others. A failing rerank batch fails its own requests; the batcher goes on
 (before, one exception ended it and every later rerank waited forever).
 """
-import os, time, asyncio, base64, bisect, gc, threading, faulthandler, signal
+import os, time, asyncio, base64, bisect, gc, json, threading, faulthandler, signal
+import urllib.request
 # every thread's stack to the log on SIGUSR1 (docker kill -s USR1 embeddings-server): the container allows no ptrace,
 # so a hang could not be read (2026-11-05: one thread at 100% CPU, every rerank and embed waiting; Cortex register #332)
 faulthandler.register(signal.SIGUSR1, all_threads=True)
@@ -172,6 +175,10 @@ RR_TOKEN_BUDGET = int(os.getenv("RERANK_TOKEN_BUDGET", str(64 * 512)))
 # ---- embeddings (optional) ------------------------------------------------
 EMBED_ENABLED = os.getenv("EMBED_ENABLED", "false").lower() in ("1", "true", "yes")
 EM_PATH = os.getenv("EMBED_MODEL_PATH", "/models/bge-m3")
+# BGE_ENABLED=false: neither bge-m3 nor bge-reranker-v2-m3 is loaded; a request for one of them (an /embed without
+# `dense_model`, a /v1/rerank without the second reranker's name) gets a 503 that says so, and its caller is logged
+# (_bge_off). The second dense model and the second reranker stay. Default true: a machine that still needs bge
+BGE_ENABLED = os.getenv("BGE_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
 EM_MAXLEN = int(os.getenv("EMBED_MAX_LENGTH", "512"))
 # Embeddings can run on a SEPARATE device from the reranker. Default CPU so the
 # sparse model adds 0 VRAM (query-time sparse = one short text; the fleet keeps
@@ -248,6 +255,10 @@ RR2_TOKEN_BUDGET = int(os.getenv("RERANK2_TOKEN_BUDGET") or RR_TOKEN_BUDGET)
 # Measured 2026-12-27, the ArcadeDB lab
 RR2_DTYPE = (os.getenv("RERANK2_DTYPE") or "bfloat16").strip()
 RR2_TEXT_ONLY = os.getenv("RERANK2_TEXT_ONLY", "true").strip().lower() not in ("0", "false", "no", "off")
+ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "").strip()          # the /admin routes', here and at RERANK2_URL
+# RERANK2_URL: the second reranker's scores computed by the service there (vllm_rerank/server.py: vLLM, faster than the
+# PyTorch here - cortex register #963) instead of in this process; everything else about it stays here. Empty: here
+RR2_URL = "" if OV else os.getenv("RERANK2_URL", "").strip().rstrip("/")
 RR_IDLE_UNLOAD = max(0, int(os.getenv("RERANK_IDLE_UNLOAD_SECONDS") or 0)) if RR2_ENABLED else 0
 _rr_used = [time.monotonic()]         # when the first reranker last scored (RERANK_IDLE_UNLOAD_SECONDS)
 RR2_CAL_PATH = os.getenv("RERANK2_CALIBRATION") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "calibration", RR2_NAME + ".json")
@@ -314,6 +325,49 @@ def _rr2_dtype(device: str):
     return torch.float32 if device == "cpu" and DEVICE == "cpu" else getattr(torch, RR2_DTYPE)
 
 
+class _Rr2Remote:
+    """The second reranker in its own service (RERANK2_URL), where a model of this process is expected: `to` moves its
+    weights between the card and host memory (the lease, the Ranker setting), `scores` asks for a batch's."""
+
+    def __init__(self):
+        self.on_host = None                    # where the weights are; None: not known, asked for on the next move
+
+    def _post(self, path: str, body: dict, timeout: float) -> dict:
+        req = urllib.request.Request(RR2_URL + path, json.dumps(body).encode(), method="POST", headers={
+            "Content-Type": "application/json", **({"Authorization": f"Bearer {ADMIN_TOKEN}"} if ADMIN_TOKEN else {})})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return json.load(r)
+        except OSError as e:                   # refused, timed out, or an HTTP error: said with the service's name
+            raise RuntimeError(f"the reranker's service at {RR2_URL} did not answer {path}: {e}") from e
+
+    def to(self, device: str):
+        host = device == "cpu"
+        if host != self.on_host:
+            try:
+                out = self._post("/admin/release" if host else "/admin/load", {}, 60)
+                self.on_host = host
+                print(f"[emb-srv] {RR2_NAME} at {RR2_URL}: weights {'in host memory' if host else 'on the card'}"
+                      f"{', %s MiB given back' % out['freed_mib'] if 'freed_mib' in out else ''}", flush=True)
+            except RuntimeError as e:          # the other models still move; its own next request says it is down
+                print(f"[emb-srv] {e}", flush=True)
+        return self
+
+    def scores(self, ids: List[List[int]]) -> List[float]:
+        out = self._post("/score", {"ids": ids}, 120)["scores"]
+        self.on_host = False                   # a request brings its weights back
+        if len(out) != len(ids):
+            raise RuntimeError(f"the reranker's service gave {len(out)} scores for {len(ids)} passages")
+        return out
+
+    def state(self) -> dict:
+        try:
+            with urllib.request.urlopen(RR2_URL + "/health", timeout=3) as r:
+                return json.load(r)
+        except OSError as e:
+            return {"status": "down", "error": str(e)}
+
+
 def _rr2_build(device: str):
     """The second reranker and its tokenizer read from disk onto `device`, in bfloat16 as its weights are stored (also
     in host memory while the GPU is lent out, so it goes back to the card as it was). Its model code is the folder's own
@@ -326,6 +380,8 @@ def _rr2_build(device: str):
         return ov_backend.checked(RR2_OV, ov_backend.device_of(device), "logits", RR2_OV_PRECISION, RR2_OV_TOLERANCE)
     if _rr2_tok is None:
         _rr2_tok = AutoTokenizer.from_pretrained(RR2_PATH)
+    if RR2_URL:
+        return _Rr2Remote().to(device)
     m = AutoModelForSequenceClassification.from_pretrained(RR2_PATH, trust_remote_code=True, dtype=_rr2_dtype(device))
     if RR2_TEXT_ONLY:
         # the picture encoder and its projector, which a text pair never runs: ~790 MiB of the card, no score changed
@@ -342,7 +398,6 @@ def _rr2_calibration():
     """(xs, ys) of RERANK2_CALIBRATION, or None: no file, raw scores answered."""
     if not (RR2_ENABLED and os.path.isfile(RR2_CAL_PATH)):
         return None
-    import json
     d = json.load(open(RR2_CAL_PATH, encoding="utf-8"))
     xs, ys = [float(v) for v in d["x"]], [float(v) for v in d["y"]]
     if len(xs) < 2 or len(xs) != len(ys) or any(a >= b for a, b in zip(xs, xs[1:])) or any(a >= b for a, b in zip(ys, ys[1:])):
@@ -367,7 +422,7 @@ def _calibrated(score: float) -> float:
 _t = time.time()
 _rr_tok = None                        # loaded with the reranker (_rr_tokenizer)
 # unloaded (Ranker = Fusion): not loaded at all - read from disk when it is turned on or asked for (_rr_set, _rr_score)
-_rr_model = None if (_RR["state"] == "unloaded" or RR_IDLE_UNLOAD) else _rr_build(_RR_START)
+_rr_model = None if (_RR["state"] == "unloaded" or RR_IDLE_UNLOAD or not BGE_ENABLED) else _rr_build(_RR_START)
 print(f"[emb-srv] reranker {'ready' if _rr_model is not None else 'not loaded (' + ('read when asked for' if RR_IDLE_UNLOAD and _RR['state'] != 'unloaded' else 'unloaded') + ')'} in {time.time()-_t:.1f}s "
       f"(max_len={RR_MAXLEN} max_batch={RR_MAXBATCH} window={RR_WINDOW*1000:.0f}ms)", flush=True)
 _rr2_tok = _rr2_model = None          # the second reranker: loaded and dropped with the first (_rr_set)
@@ -381,10 +436,10 @@ if RR2_ENABLED and _RR["state"] != "unloaded" and not RR2_IDLE_UNLOAD:
           f"({'scores on the first reranker scale: ' + RR2_CAL_PATH if _RR2_CAL else 'raw scores: no calibration file'})", flush=True)
 
 _em_tok = _em_model = _sparse_linear = None
-if EMBED_ENABLED:
+if EMBED_ENABLED and BGE_ENABLED:
     _t = time.time()
     _em_tok = AutoTokenizer.from_pretrained(EM_PATH)
-if EMBED_ENABLED and OV:
+if EMBED_ENABLED and BGE_ENABLED and OV:
     # the same sparse head as PyTorch's (sparse_linear.pt), applied on the CPU to OpenVINO's hidden states
     if not EM_IDLE_UNLOAD:
         _em_model = ov_backend.Model(EM_ONNX, ov_backend.device_of(_EM_START), "hidden")
@@ -393,7 +448,7 @@ if EMBED_ENABLED and OV:
     _sparse_linear = True
     print(f"[emb-srv] bge-m3 (dense+sparse) " + (f"compiled when asked for, dropped after {EM_IDLE_UNLOAD} s unused"
           if EM_IDLE_UNLOAD else f"ready in {time.time()-_t:.1f}s on {_EM_START}") + " (openvino)", flush=True)
-elif EMBED_ENABLED:
+elif EMBED_ENABLED and BGE_ENABLED:
     _em_model = AutoModel.from_pretrained(EM_PATH, dtype=_EM_DTYPE).to(_EM_START).eval()
     # learned-sparse head: Linear(hidden, 1); weights in sparse_linear.pt
     sd = torch.load(os.path.join(EM_PATH, "sparse_linear.pt"), map_location=_EM_START)
@@ -583,6 +638,8 @@ def _lease_release(reason: str, minutes: float, by: str) -> dict:
                 # bge-m3 answering on the CPU: its request would be lost with the process - the models are moved instead
                 restart = _initialized() and not _restarting[0] and not _cpu_busy[0]
                 if restart:
+                    if RR2_URL and _rr2_model is not None:       # its weights are another process's, which stays
+                        _rr2_model.to("cpu")
                     os.environ.update(EMB_LEASE_UNTIL=str(until), EMB_LEASE_REASON=str(reason)[:100], EMB_LEASE_BY=str(by)[:60],
                                       EMBED_DEVICE=EM_DEVICE)              # where it was put since the start (_em_set)
                     _restarting[0] = True
@@ -627,13 +684,15 @@ def _rr_set(state: str) -> dict:
             _t = time.time()
             before = _reserved()
             if state == "loaded":
-                if not RR_IDLE_UNLOAD:                  # else read when a request asks for it (_rr_score)
+                if not RR_IDLE_UNLOAD and BGE_ENABLED:  # else read when a request asks for it (_rr_score)
                     _rr_model = _rr_build("cpu" if _lease["state"] == "released" else DEVICE)
                 if RR2_ENABLED and not RR2_IDLE_UNLOAD:     # else compiled when a request asks for it (_rr_score)
                     _rr2_model = _rr2_build("cpu" if _lease["state"] == "released" else DEVICE)
             else:
                 _rr_model = None
                 _rr_tok = None
+                if RR2_URL and _rr2_model is not None:
+                    _rr2_model.to("cpu")
                 _rr2_model = _rr2_tok = None
                 gc.collect()
                 for a in _accelerators():
@@ -661,7 +720,7 @@ def _em_set(where: str) -> dict:
     stays on its own device (DN_DEVICE)."""
     global EM_DEVICE, _EM_DTYPE
     target = _gpu() if where == "gpu" else "cpu"
-    if _em_model is None and EM_IDLE_UNLOAD and EMBED_ENABLED:     # not compiled now: the next request compiles it there
+    if _em_model is None and EM_IDLE_UNLOAD and EMBED_ENABLED and BGE_ENABLED:     # not compiled now: the next request compiles it there
         with _gpu_lock:
             EM_DEVICE = target
         return _models_state()
@@ -695,7 +754,7 @@ def _em_set(where: str) -> dict:
 
 
 def _models_state() -> dict:
-    return {"reranker": {"state": _RR["state"], "device": DEVICE}, "embedder": {"device": EM_DEVICE, "enabled": EMBED_ENABLED},
+    return {"reranker": {"state": _RR["state"], "device": DEVICE}, "embedder": {"device": EM_DEVICE, "enabled": EMBED_ENABLED and BGE_ENABLED},
             "dense_model": DENSE_NAME if DENSE_ENABLED else None, "dense_device": DN_DEVICE if DENSE_ENABLED else None,
             "reranker2": RR2_NAME if RR2_ENABLED else None,
             "accelerator": _gpu(), "backend": "openvino" if OV else "torch", "backends": _BACKENDS,
@@ -851,7 +910,7 @@ def _rr_score(pairs: List[List[str]], second: bool = False) -> List[float]:
     with _rr_lock:
         if _RR["state"] == "unloaded":               # asked for while unloaded: read from disk onto its device (and
             _t = time.time()                         # said, so a use that still calls it under Fusion shows in the log)
-            if not RR_IDLE_UNLOAD:
+            if not RR_IDLE_UNLOAD and BGE_ENABLED:
                 _rr_model = _rr_build(DEVICE)
             if RR2_ENABLED and not RR2_IDLE_UNLOAD:
                 _rr2_model = _rr2_build(DEVICE)
@@ -878,6 +937,8 @@ def _rr_score(pairs: List[List[str]], second: bool = False) -> List[float]:
                                                    {"role": "document", "content": [{"type": "text", "text": d}]}],
                                                   tokenize=False, add_generation_prompt=False) for q, d in pairs]
             ids = _rr2_tok(texts, add_special_tokens=False, truncation=True, max_length=RR_MAXLEN)["input_ids"]
+            if RR2_URL:
+                return _rr2_model.scores(ids)
             scores2: List[float] = [0.0] * len(pairs)
             for g in _groups([len(x) for x in ids], RR2_TOKEN_BUDGET):
                 if OV:
@@ -1188,8 +1249,20 @@ class EmbedRequest(BaseModel):
     encoding: Literal["float", "base64"] = "float"    # how the dense vectors are answered: JSON lists, or raw float32
 
 
+def _bge_off(request: Request, what: str) -> None:
+    """BGE_ENABLED=false: the request refused, and who asked said in the log (the list of what still needs bge)."""
+    if BGE_ENABLED:
+        return
+    who = request.client.host if request.client else "?"
+    print(f"[emb-srv] BGE OFF: {what} asked for by {who} ({request.headers.get('user-agent', '?')})", flush=True)
+    raise HTTPException(503, f"{what} is switched off here (BGE_ENABLED=false): name the model, "
+                             f"{'model=' + RR2_NAME if 'reranker' in what else 'dense_model=' + DENSE_NAME}")
+
+
 @app.post("/v1/rerank")
-async def rerank(req: RerankRequest):
+async def rerank(req: RerankRequest, request: Request):
+    if req.model != RR2_NAME:
+        _bge_off(request, "bge-reranker-v2-m3")
     if not req.documents:
         return {"model": req.model or "bge-reranker-v2-m3", "object": "list",
                 "usage": {"prompt_tokens": 0, "total_tokens": 0}, "results": []}
@@ -1229,6 +1302,8 @@ async def _watch(request: Request, work: asyncio.Future, gone: threading.Event) 
 async def embed(req: EmbedRequest, request: Request):
     if not EMBED_ENABLED:
         raise HTTPException(503, "embeddings disabled (set EMBED_ENABLED=true)")
+    if not req.dense_model or req.dense_model == "bge-m3":
+        _bge_off(request, "bge-m3")
     if not req.texts:
         return {"vectors": [], "sparse": []}
     if req.dense_model and req.dense_model != "bge-m3":
@@ -1263,7 +1338,6 @@ async def embed(req: EmbedRequest, request: Request):
     return JSONResponse(resp)            # plain lists and numbers already: FastAPI's own walk over each number left out
 
 
-ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "").strip()
 
 
 def admin(authorization: Optional[str] = Header(default=None)) -> None:
@@ -1346,10 +1420,10 @@ async def models_set(body: Models):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "device": DEVICE, "backend": "openvino" if OV else "torch", "rerank_model": RR_PATH, "rerank_state": _RR["state"],
-            "rerank_max_batch": RR_MAXBATCH, "embed_enabled": EMBED_ENABLED,
-            "embed_model": EM_PATH if EMBED_ENABLED else None, "dense_model": DENSE_NAME if DENSE_ENABLED else None,
-            "rerank2_model": RR2_NAME if RR2_ENABLED else None, "rerank2_calibrated": _RR2_CAL is not None,
+    return {"status": "ok", "device": DEVICE, "backend": "openvino" if OV else "torch", "rerank_model": RR_PATH if BGE_ENABLED else None, "rerank_state": _RR["state"],
+            "rerank_max_batch": RR_MAXBATCH, "embed_enabled": EMBED_ENABLED, "bge_enabled": BGE_ENABLED,
+            "embed_model": EM_PATH if EMBED_ENABLED and BGE_ENABLED else None, "dense_model": DENSE_NAME if DENSE_ENABLED else None,
+            "rerank2_model": RR2_NAME if RR2_ENABLED else None, "rerank2_service": _Rr2Remote().state() if RR2_ENABLED and RR2_URL else None, "rerank2_calibrated": _RR2_CAL is not None,
             "rerank_on_card": _rr_model is not None, "rerank_idle_unload_seconds": RR_IDLE_UNLOAD,
-            "embed_device": EM_DEVICE if EMBED_ENABLED else None, "dense_device": DN_DEVICE if DENSE_ENABLED else None,
+            "embed_device": EM_DEVICE if EMBED_ENABLED and BGE_ENABLED else None, "dense_device": DN_DEVICE if DENSE_ENABLED else None,
             **_ov_state()}
